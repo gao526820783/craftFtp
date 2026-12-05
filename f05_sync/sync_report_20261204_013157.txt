@@ -1,0 +1,11 @@
+差异预览
+[1] edit.txt	冲突(跳过)
+[2] local_only.txt	冲突(跳过)
+[3] sync	下载
+[4] sync/a.txt	下载
+[5] sync/c.txt	下载
+[6] sync/sub	下载
+[7] sync/sub/r.txt	下载
+
+
+Summary: 0 upload, 5 download, 0 delete, 2 conflict

@@ -1,0 +1,327 @@
+{
+  "artifacts": [
+    {
+      "artifact_id": "artifact_e6821d95e5d6572b31a0ec12",
+      "current_revision_id": "revision_07ec85cda5551e70b0862792",
+      "filename": "build.bat",
+      "kind": "document",
+      "mime": "text/plain",
+      "rel_path": "build.bat",
+      "revisions": [
+        {
+          "artifact_revision_id": "revision_07ec85cda5551e70b0862792",
+          "produced_at": "2026-12-02T12:53:32+08:00",
+          "sha256": "abce3fa19b68b79cb53ee7398ec44563a64f830bdb41da4f55721be14e1d0a41",
+          "size": 720,
+          "turn_id": "544c8279-fec2-4028-b8ec-ac8a68c04e0a"
+        }
+      ]
+    },
+    {
+      "artifact_id": "artifact_6240f6d924b7247769ef38d4",
+      "current_revision_id": "revision_ee6cbaf50a634e6b27eb5701",
+      "filename": "askpass.exe",
+      "kind": "file",
+      "mime": "application/x-msdownload",
+      "rel_path": "askpass.exe",
+      "revisions": [
+        {
+          "artifact_revision_id": "revision_815376bc5970507e68d3c875",
+          "produced_at": "2026-12-02T12:53:43+08:00",
+          "sha256": "872443085583cbb9f7d4610bfd303c4a9e07e9a1ae53ee7caee35d83c94a58e3",
+          "size": 141312,
+          "turn_id": "544c8279-fec2-4028-b8ec-ac8a68c04e0a"
+        },
+        {
+          "artifact_revision_id": "revision_ee6cbaf50a634e6b27eb5701",
+          "produced_at": "2026-12-02T12:55:02+08:00",
+          "sha256": "35caf8b17108ea93f21b43e03fb57c4306bf334bc7b3791c5f4e0a7ba565e09b",
+          "size": 141312,
+          "turn_id": "544c8279-fec2-4028-b8ec-ac8a68c04e0a"
+        }
+      ]
+    },
+    {
+      "artifact_id": "artifact_f17268b1edd60c98e8a33254",
+      "current_revision_id": "revision_c6de0251b42be374e350ce01",
+      "filename": "craftFtp.exe",
+      "kind": "file",
+      "mime": "application/x-msdownload",
+      "rel_path": "craftFtp.exe",
+      "revisions": [
+        {
+          "artifact_revision_id": "revision_278d0ea1bb54b482bbab219d",
+          "produced_at": "2026-12-02T12:53:43+08:00",
+          "sha256": "142fcc085d40a6328bed595cf8dad2e754fe7afbf8d94fdef89b062f07f036d6",
+          "size": 2257408,
+          "turn_id": "544c8279-fec2-4028-b8ec-ac8a68c04e0a"
+        },
+        {
+          "artifact_revision_id": "revision_c6de0251b42be374e350ce01",
+          "produced_at": "2026-12-02T12:55:02+08:00",
+          "sha256": "fc4d183f867a9e68f0f36e9d850b753b7524d991ddf8c0c973344add28a84915",
+          "size": 2260480,
+          "turn_id": "544c8279-fec2-4028-b8ec-ac8a68c04e0a"
+        }
+      ]
+    },
+    {
+      "artifact_id": "artifact_cb914f4a6f6bea52e6551797",
+      "current_revision_id": "revision_da5805ca993a1059ee99d031",
+      "filename": "sftp.inc",
+      "kind": "document",
+      "mime": "text/plain",
+      "rel_path": "sftp.inc",
+      "revisions": [
+        {
+          "artifact_revision_id": "revision_092759646138f042e8e2ed57",
+          "produced_at": "2026-12-02T12:54:32+08:00",
+          "sha256": "71c287d444fec6f48b69018e612c065ff7dae51859b5ecb0e0c995cb1a3159a5",
+          "size": 15097,
+          "turn_id": "544c8279-fec2-4028-b8ec-ac8a68c04e0a"
+        },
+        {
+          "artifact_revision_id": "revision_4a308316cb36e0b6799bf4c0",
+          "produced_at": "2026-12-02T13:09:46+08:00",
+          "sha256": "da973feddd9830f2325bf4b96df3e46365191fb3b917955400369b516a9c151e",
+          "size": 15345,
+          "turn_id": "544c8279-fec2-4028-b8ec-ac8a68c04e0a"
+        },
+        {
+          "artifact_revision_id": "revision_8ccd29f627c213ff7314e0ee",
+          "produced_at": "2026-12-02T13:09:59+08:00",
+          "sha256": "3383a584ccb0a4cb202b78df0956c288728a7d84f7c1af646f51d16d075fefea",
+          "size": 15870,
+          "turn_id": "544c8279-fec2-4028-b8ec-ac8a68c04e0a"
+        },
+        {
+          "artifact_revision_id": "revision_6a69fe560bc26b10f557bc66",
+          "produced_at": "2026-12-02T13:10:11+08:00",
+          "sha256": "2cd0c29fb16ae9ecbc2c8ff15dedb43ee12cd9c9d8ed6404fb51730bb61a5af5",
+          "size": 15952,
+          "turn_id": "544c8279-fec2-4028-b8ec-ac8a68c04e0a"
+        },
+        {
+          "artifact_revision_id": "revision_da5805ca993a1059ee99d031",
+          "produced_at": "2026-12-02T13:10:28+08:00",
+          "sha256": "22ecb2fb80a595e00b3bc8bffcc8e0fb416fe7a9c73493d287c755305f9e3e54",
+          "size": 16603,
+          "turn_id": "544c8279-fec2-4028-b8ec-ac8a68c04e0a"
+        }
+      ]
+    },
+    {
+      "artifact_id": "artifact_437bd489f70ecd1efcb62b7e",
+      "current_revision_id": "revision_7df8e10b5b8f71d66862391f",
+      "filename": "craftFtp.cpp",
+      "kind": "document",
+      "mime": "text/plain",
+      "rel_path": "craftFtp.cpp",
+      "revisions": [
+        {
+          "artifact_revision_id": "revision_6ecd95f32ea2ad054cfb5b12",
+          "produced_at": "2026-12-02T12:54:42+08:00",
+          "sha256": "fab1c7155ef0e6445f163300ec69df559cdddeec67bba451af4dcc29e0300e5e",
+          "size": 198301,
+          "turn_id": "544c8279-fec2-4028-b8ec-ac8a68c04e0a"
+        },
+        {
+          "artifact_revision_id": "revision_7df8e10b5b8f71d66862391f",
+          "produced_at": "2026-12-02T12:54:50+08:00",
+          "sha256": "61c52203d44a68d7d87faf9830244c3bedff7df5627193f10f49252033557c39",
+          "size": 198312,
+          "turn_id": "544c8279-fec2-4028-b8ec-ac8a68c04e0a"
+        }
+      ]
+    },
+    {
+      "artifact_id": "artifact_371573bcdfbcd8bdecb6cc56",
+      "current_revision_id": "revision_53159a58f88c64493c61522e",
+      "filename": "sftp_test_server.py",
+      "kind": "code",
+      "mime": "text/x-python",
+      "rel_path": "sftp_test_server.py",
+      "revisions": [
+        {
+          "artifact_revision_id": "revision_78f2d613842daee4775eb693",
+          "produced_at": "2026-12-02T12:55:39+08:00",
+          "sha256": "a0d9863b222e81126edf5631c98527f5d31e78403d27ae4681b4bb52ff4a9c0e",
+          "size": 6020,
+          "turn_id": "544c8279-fec2-4028-b8ec-ac8a68c04e0a"
+        },
+        {
+          "artifact_revision_id": "revision_999233347edffbd73ce0870d",
+          "produced_at": "2026-12-02T13:00:47+08:00",
+          "sha256": "a5a05807bf9d88c745456dc08de4f9713fd07c574dd916c84f9d2dff241cbaeb",
+          "size": 6388,
+          "turn_id": "544c8279-fec2-4028-b8ec-ac8a68c04e0a"
+        },
+        {
+          "artifact_revision_id": "revision_239b1dd178a7de90b6afcec8",
+          "produced_at": "2026-12-02T13:01:09+08:00",
+          "sha256": "a9a111215619307f7887ca17c2483fd5ed7b46a6af7aa53ec6976d45136d447e",
+          "size": 6299,
+          "turn_id": "544c8279-fec2-4028-b8ec-ac8a68c04e0a"
+        },
+        {
+          "artifact_revision_id": "revision_cf7cddc2c6747d04930eee9b",
+          "produced_at": "2026-12-02T13:01:56+08:00",
+          "sha256": "303dd64029845a16833de4369b5dd5dccb59ea67c767474acb3130f3db70074f",
+          "size": 6269,
+          "turn_id": "544c8279-fec2-4028-b8ec-ac8a68c04e0a"
+        },
+        {
+          "artifact_revision_id": "revision_cbda09cdac973122d0695ab9",
+          "produced_at": "2026-12-02T13:04:56+08:00",
+          "sha256": "000020daf39e302e512dfd4046c0fecb388d7b19b5f32a4f724103c9e8ea638e",
+          "size": 6583,
+          "turn_id": "544c8279-fec2-4028-b8ec-ac8a68c04e0a"
+        },
+        {
+          "artifact_revision_id": "revision_f7cc426c0584853a7c56da9a",
+          "produced_at": "2026-12-02T13:06:22+08:00",
+          "sha256": "65174b9d58a0371dab8eae8f53b4468ed59e362af9f55e8cf31d2a1ed3352b78",
+          "size": 6013,
+          "turn_id": "544c8279-fec2-4028-b8ec-ac8a68c04e0a"
+        },
+        {
+          "artifact_revision_id": "revision_eb9bc03178bf6a5590e55104",
+          "produced_at": "2026-12-02T13:13:40+08:00",
+          "sha256": "e6c5c7c19f36105a1beb3b09e1389d9fa15148ddf2f629a4ea3fd0fb6f3edfea",
+          "size": 6343,
+          "turn_id": "544c8279-fec2-4028-b8ec-ac8a68c04e0a"
+        },
+        {
+          "artifact_revision_id": "revision_22f9f2ab86bda288e89aaf8f",
+          "produced_at": "2026-12-02T13:18:17+08:00",
+          "sha256": "9f731301afb61f2d5283a5cdf1df1c470efa9309569f3945b8d09288917a5d5d",
+          "size": 6738,
+          "turn_id": "544c8279-fec2-4028-b8ec-ac8a68c04e0a"
+        },
+        {
+          "artifact_revision_id": "revision_257572232a37a7f2a2bad038",
+          "produced_at": "2026-12-02T13:19:17+08:00",
+          "sha256": "c341c7b4542e99d2e39b348faca5be22ca0e2453b42b7e6e1bf434112acb594b",
+          "size": 6997,
+          "turn_id": "544c8279-fec2-4028-b8ec-ac8a68c04e0a"
+        },
+        {
+          "artifact_revision_id": "revision_53159a58f88c64493c61522e",
+          "produced_at": "2026-12-02T13:22:50+08:00",
+          "sha256": "0383be91918faa0fe28c38ac845382a0f33903349af334e86ac31e91b05eff73",
+          "size": 7166,
+          "turn_id": "544c8279-fec2-4028-b8ec-ac8a68c04e0a"
+        }
+      ]
+    },
+    {
+      "artifact_id": "artifact_68415acc2cce4c4974e99f0d",
+      "current_revision_id": "revision_16e91409533d1e8cf25badba",
+      "filename": "test_sftp_key_tmp",
+      "kind": "file",
+      "mime": "application/octet-stream",
+      "rel_path": "test_sftp_key_tmp",
+      "revisions": [
+        {
+          "artifact_revision_id": "revision_16e91409533d1e8cf25badba",
+          "produced_at": "2026-12-02T13:13:09+08:00",
+          "sha256": "c04707d19e05df92996833fc3883a2532e88afd1e5ffe8427ef9d01cc4ef0b96",
+          "size": 1831,
+          "turn_id": "544c8279-fec2-4028-b8ec-ac8a68c04e0a"
+        }
+      ]
+    },
+    {
+      "artifact_id": "artifact_e62fec124dda436f72d2885f",
+      "current_revision_id": "revision_c60a75a41f4c2f6c5de7417f",
+      "filename": "paramiko_debug.log",
+      "kind": "file",
+      "mime": "application/octet-stream",
+      "rel_path": "paramiko_debug.log",
+      "revisions": [
+        {
+          "artifact_revision_id": "revision_c60a75a41f4c2f6c5de7417f",
+          "produced_at": "2026-12-02T13:18:08+08:00",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "size": 0,
+          "turn_id": "544c8279-fec2-4028-b8ec-ac8a68c04e0a"
+        }
+      ]
+    },
+    {
+      "artifact_id": "artifact_439e7e0078c1673db056a385",
+      "current_revision_id": "revision_d14ee72d59d0a00fa076784b",
+      "filename": "sftp_upload_test.txt",
+      "kind": "document",
+      "mime": "text/plain",
+      "rel_path": "sftp_upload_test.txt",
+      "revisions": [
+        {
+          "artifact_revision_id": "revision_d14ee72d59d0a00fa076784b",
+          "produced_at": "2026-12-02T13:24:00+08:00",
+          "sha256": "d52841142c499b6e75f251d4ddf17aac904fe535a00287fcaf13f4e37e9a1a5c",
+          "size": 26,
+          "turn_id": "544c8279-fec2-4028-b8ec-ac8a68c04e0a"
+        }
+      ]
+    },
+    {
+      "artifact_id": "artifact_7bc827883c4c7aef6afece8e",
+      "current_revision_id": "revision_ec9a37249fb6eef6dda34db8",
+      "filename": "sftp_downloaded.txt",
+      "kind": "document",
+      "mime": "text/plain",
+      "rel_path": "sftp_downloaded.txt",
+      "revisions": [
+        {
+          "artifact_revision_id": "revision_ec9a37249fb6eef6dda34db8",
+          "produced_at": "2026-12-02T13:24:11+08:00",
+          "sha256": "d52841142c499b6e75f251d4ddf17aac904fe535a00287fcaf13f4e37e9a1a5c",
+          "size": 26,
+          "turn_id": "544c8279-fec2-4028-b8ec-ac8a68c04e0a"
+        }
+      ]
+    },
+    {
+      "artifact_id": "artifact_acc6adda13c12816399b4546",
+      "current_revision_id": "revision_6040b53dbf4ffe9e050f66a9",
+      "filename": "bigtest_dl.bin",
+      "kind": "file",
+      "mime": "application/octet-stream",
+      "rel_path": "bigtest_dl.bin",
+      "revisions": [
+        {
+          "artifact_revision_id": "revision_6040b53dbf4ffe9e050f66a9",
+          "produced_at": "2026-12-02T13:27:58+08:00",
+          "sha256": "5919c487126bdaea019ef20fd452a8194eeb5c189516ed09508ddb1de662b2bc",
+          "size": 100000,
+          "turn_id": "544c8279-fec2-4028-b8ec-ac8a68c04e0a"
+        }
+      ]
+    },
+    {
+      "artifact_id": "artifact_1e33cd1e1b826afdb4123b4d",
+      "current_revision_id": "revision_cc3e633688891b543ca28321",
+      "filename": "SFTP_EXT_ENHANCE_VERIFY_20261202.md",
+      "kind": "document",
+      "mime": "text/markdown",
+      "rel_path": "SFTP_EXT_ENHANCE_VERIFY_20261202.md",
+      "revisions": [
+        {
+          "artifact_revision_id": "revision_cc3e633688891b543ca28321",
+          "produced_at": "2026-12-02T13:30:43+08:00",
+          "sha256": "17802b181b5cba21a421b981de4f31754259dd4de028f7bee6c92c980f68fea7",
+          "size": 6392,
+          "turn_id": "544c8279-fec2-4028-b8ec-ac8a68c04e0a"
+        }
+      ]
+    }
+  ],
+  "created_at": "2026-12-02T04:41:20.231919+00:00",
+  "current_turn_id": "544c8279-fec2-4028-b8ec-ac8a68c04e0a",
+  "execution_status": "completed",
+  "schema_version": 3,
+  "session_id": "98946e36-cc7f-4458-b31d-2820bea02c42",
+  "task_id": "98946e36-cc7f-4458-b31d-2820bea02c42",
+  "updated_at": "2026-12-02T05:31:51.237821+00:00"
+}

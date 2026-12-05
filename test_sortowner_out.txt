@@ -1,0 +1,16 @@
+  [PASS] 999/0 < 1000/0 (numeric, not string)
+  [PASS] 1000/0 > 999/0
+  [PASS] 1000000/0 > 999999/0 (7 vs 6 digits)
+  [PASS] 1000/5 < 1000/10 (GID numeric)
+  [PASS] 1000/10 > 1000/5
+  [PASS] equal uid/gid -> tie=0 (name fallback)
+  [PASS] non-numeric fallback: root > admin (string)
+  [PASS] numeric vs non-numeric -> string compare ('1000'<'root')
+  [PASS] numeric vs non-numeric symmetric ('root'>'1000')
+
+  ascending order: nest(200/1 777) sftp(200/1 666) resume(300/0 666) hostkey(999/2 666) f1000(1000/0 666)
+  [PASS] full ascending: folder pinned, then 200/1<300/0<999/2<1000/0
+  descending order: nest(200/1 777) f1000(1000/0 666) hostkey(999/2 666) resume(300/0 666)
+  [PASS] full descending: 1000/0>999/2>300/0, folder still pinned
+
+ALL TESTS PASSED

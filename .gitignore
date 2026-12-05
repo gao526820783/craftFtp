@@ -1,0 +1,38 @@
+# craftFtp build/test artifacts (P-11)
+# scratch/ holds temp & debug files moved out of the repo root.
+/scratch/
+
+# Build outputs
+/craftFtp.exe
+/craftFtp.obj
+/craftFtp.res
+/craftFtp.pdb
+/craftFtp.ilk
+/craftFtp.map
+/*.exe
+/*.obj
+/*.pdb
+/*.ilk
+/*.map
+
+# Debug/test logs and data
+/*.log
+/*.out
+/*.bin
+/*.png
+/_*.cpp
+/_*.py
+/_*.bat
+/_*.inc
+/_*.txt
+
+# Test root directories
+/__pycache__/
+
+# Editor/temp
+*.tmp
+*.bak
+
+# Windows reserved device name accidentally created by a "> nul" redirect.
+# Git cannot index it; keep it untracked instead of deleting it.
+/nul

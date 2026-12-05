@@ -1,0 +1,382 @@
+// ---- S-09 多标签 / 标签组 ----
+// An Xftp-style in-window tab bar between the toolbar and the quick-connect bar.
+// Each tab owns an independent connection (see TabCtx) and shows the session
+// name plus a close (x) button. Clicking a tab switches the active-tab aliases;
+// groups are rendered as a small colored dot / group label prefix.
+#pragma once
+
+static const wchar_t* kTabBarClass=L"CraftTabBar";
+static int g_tabHover=-1;        // tab under the mouse (-1 none)
+static int g_tabHoverClose=-1;   // tab whose close button is hovered
+static int g_tabDownClose=-1;    // tab whose close button is pressed
+// ---- S-09 tab drag-reorder (drag a tab left/right to reorder / regroup) ----
+static int g_tabDragIdx=-1;      // tab being dragged (-1 none)
+static int g_tabDragX=0, g_tabDragY=0;   // drag start point (client coords)
+static bool g_topTabDragging=false; // has moved past the drag threshold
+
+static std::wstring tabLabel(int idx);   // fwd
+static int tabBarHeight(){ return DPI(26); }
+static int tabCloseW(){ return DPI(16); }
+static void tabBarRefresh();             // fwd
+static LRESULT CALLBACK TabBarWndProc(HWND,UINT,WPARAM,LPARAM);   // fwd
+static void tabClose(int i);             // fwd
+static void tearOffTab(int idx);         // fwd (G-11)
+static void tabReorder(int from,int to); // fwd
+static int tabAdd(const std::string& name,int group=0);   // fwd
+static int tabWidth(int idx){
+    if(idx<0||idx>=(int)g_tabs.size()) return DPI(80);
+    std::wstring t=tabLabel(idx);
+    SIZE sz{}; HDC dc=GetDC(g_tabBar?g_tabBar:nullptr);
+    if(dc){ HFONT f=(HFONT)GetStockObject(DEFAULT_GUI_FONT); HFONT of=(HFONT)SelectObject(dc,f);
+        GetTextExtentPoint32W(dc,t.c_str(),(int)t.size(),&sz); SelectObject(dc,of); ReleaseDC(nullptr,dc); }
+    int labelOff=(idx>=0&&idx<(int)g_tabs.size()&&g_tabs[idx].group>0)?DPI(14):DPI(8);
+    return DPI(14)+sz.cx+DPI(6)+tabCloseW()+DPI(8)+(labelOff-DPI(8));
+}
+
+// Draw the whole tab bar.
+static void tabBarPaint(HWND hwnd,HDC dc){
+    RECT rc; GetClientRect(hwnd,&rc);
+    ThemePal th=ThemeCol();
+    HBRUSH bg=CreateSolidBrush(th.bg);
+    FillRect(dc,&rc,bg);
+    DeleteObject(bg);
+    if(g_tabs.empty()){ TabCtx& t=ensureTab(0); (void)t; tabSwitch(0); }
+    int x=DPI(4);
+    for(int i=0;i<(int)g_tabs.size();++i){
+        int w=tabWidth(i);
+        RECT r{x,DPI(3),x+w,rc.bottom-DPI(3)};
+        bool active=(i==g_activeTab);
+        bool hover=(i==g_tabHover);
+        // Tab body.
+        HBRUSH body=CreateSolidBrush(active?th.listSel:th.listBg);
+        FillRect(dc,&r,body); DeleteObject(body);
+        // Left/top separator for inactive tabs.
+        if(!active){
+            HPEN pen=CreatePen(PS_SOLID,1,th.sep); HPEN op=(HPEN)SelectObject(dc,pen);
+            MoveToEx(dc,r.left,r.top,nullptr); LineTo(dc,r.left,r.bottom);
+            SelectObject(dc,op); DeleteObject(pen);
+        }
+        // Active accent underline.
+        if(active){
+            RECT ul{r.left,r.top,r.right,r.top+DPI(2)};
+            HBRUSH acc=CreateSolidBrush(th.accent); FillRect(dc,&ul,acc); DeleteObject(acc);
+        }
+        // Group indicator: a small colored dot before the label (1-4 = 4 colors).
+        int gid=g_tabs[i].group;
+        if(gid>0){
+            static const COLORREF gcol[5]={0,RGB(0x4c,0x9a,0xff),RGB(0x4c,0xd0,0x7a),RGB(0xff,0xb4,0x4c),RGB(0xff,0x6b,0x8a)};
+            COLORREF gc=gcol[(gid<=4)?gid:1];
+            HBRUSH gb=CreateSolidBrush(gc);
+            int gx=r.left+DPI(6), gy=(r.top+r.bottom)/2, gr=DPI(3);
+            SelectObject(dc,GetStockObject(NULL_PEN));
+            Ellipse(dc,gx-gr,gy-gr,gx+gr,gy+gr);
+            DeleteObject(gb);
+        }
+        // Label.
+        std::wstring t=tabLabel(i);
+        SetBkMode(dc,TRANSPARENT);
+        SetTextColor(dc,active?th.tabSelText:th.text);
+        HFONT f=(HFONT)GetStockObject(DEFAULT_GUI_FONT);
+        HFONT of=(HFONT)SelectObject(dc,f);
+        int labelOff=gid>0?DPI(14):DPI(8);
+        RECT tr{r.left+labelOff,r.top,r.right-tabCloseW()-DPI(6),r.bottom};
+        DrawTextW(dc,t.c_str(),(int)t.size(),&tr,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
+        SelectObject(dc,of);
+        // Close button.
+        RECT cr{r.right-tabCloseW()-DPI(4),r.top,r.right-DPI(2),r.bottom};
+        bool chov=(i==g_tabHoverClose), cdown=(i==g_tabDownClose);
+        if(chov||cdown){
+            HBRUSH cb=CreateSolidBrush(cdown?th.accent:RGB(0,0,0));
+            if(!cdown){ DeleteObject(cb); cb=CreateSolidBrush(th.sep); }
+            RECT br{cr.left+DPI(1),cr.top+DPI(2),cr.right-DPI(1),cr.bottom-DPI(2)};
+            FillRect(dc,&br,cb); DeleteObject(cb);
+        }
+        HPEN xp=CreatePen(PS_SOLID,1,active?th.text:th.textDim);
+        HPEN oxp=(HPEN)SelectObject(dc,xp);
+        int cx=(cr.left+cr.right)/2, cy=(cr.top+cr.bottom)/2, d=DPI(3);
+        MoveToEx(dc,cx-d,cy-d,nullptr); LineTo(dc,cx+d,cy+d);
+        MoveToEx(dc,cx-d,cy+d,nullptr); LineTo(dc,cx+d,cy-d);
+        SelectObject(dc,oxp); DeleteObject(xp);
+        x += w+DPI(2);
+        if(x>rc.right) break;
+    }
+}
+
+// Hit-test: returns the tab index under (x,y), and whether it hit the close btn.
+static int tabHitTest(HWND hwnd,int x,int y,bool* close){
+    if(close) *close=false;
+    int bx=DPI(4);
+    for(int i=0;i<(int)g_tabs.size();++i){
+        int w=tabWidth(i);
+        RECT r{bx,DPI(3),bx+w,tabBarHeight()-DPI(3)};
+        if(x>=r.left&&x<=r.right&&y>=r.top&&y<=r.bottom){
+            RECT cr{r.right-tabCloseW()-DPI(4),r.top,r.right-DPI(2),r.bottom};
+            if(close && x>=cr.left&&x<=cr.right) *close=true;
+            return i;
+        }
+        bx += w+DPI(2);
+        if(bx>tabBarHeight()*3) break;
+    }
+    return -1;
+}
+// S-09: returns the tab whose group dot the point is over (drop-to-regroup), or -1.
+static int tabGroupHitTest(int x,int y){
+    int bx=DPI(4);
+    for(int i=0;i<(int)g_tabs.size();++i){
+        int w=tabWidth(i);
+        RECT r{bx,DPI(3),bx+w,tabBarHeight()-DPI(3)};
+        if(x>=r.left+DPI(2)&&x<=r.left+DPI(10)&&y>=r.top&&y<=r.bottom)
+            return i;
+        bx += w+DPI(2);
+        if(bx>tabBarHeight()*3) break;
+    }
+    return -1;
+}
+
+// Create the tab bar window.
+static void tabBarCreate(HWND hwnd){
+    WNDCLASSW wc{}; wc.lpfnWndProc=TabBarWndProc; wc.hInstance=GetModuleHandleW(nullptr);
+    wc.hCursor=LoadCursor(nullptr,IDC_ARROW); wc.hbrBackground=nullptr;
+    wc.lpszClassName=kTabBarClass;
+    if(!GetClassInfoW(wc.hInstance,kTabBarClass,&wc)) RegisterClassW(&wc);
+    g_tabBar=CreateWindowExW(0,kTabBarClass,L"",WS_CHILD|WS_VISIBLE|WS_CLIPCHILDREN,
+        0,0,0,0,hwnd,(HMENU)IDC_TABBAR,GetModuleHandleW(nullptr),nullptr);
+    if(g_tabBar) SendMessageW(g_tabBar,WM_SETFONT,(WPARAM)UiFont(),TRUE);
+}
+
+// ---- Tab switching: point the active-tab aliases at tab i and refresh the
+// file panes / path bars so the window reflects the tab's own state. ----
+static void tabSwitchTo(int i){
+    if(i<0||i>=(int)g_tabs.size()) return;
+    if(i==g_activeTab){ tabSwitch(i); tabBarRefresh(); return; }  // bump intent; no reload needed
+    tabSwitch(i);
+    // Refresh path bars from the now-active tab.
+    if(g_remPath) SetWindowTextW(g_remPath,utf8ToWide(g_remoteDir).c_str());
+    if(g_locPath) SetWindowTextW(g_locPath,utf8ToWide(g_localDir).c_str());
+    // Repopulate the file panes from the tab's cached lists.
+    if(g_remList) populateListView(g_remList,g_remoteList);
+    if(g_locList) populateListView(g_locList,g_localList);
+    tabBarRefresh();
+    if(isConn()) enqueue(WC_LIST_REMOTE);
+    else refreshLocal();
+}
+
+// ---- Tab bar window procedure ----
+static LRESULT CALLBACK TabBarWndProc(HWND hwnd,UINT m,WPARAM wp,LPARAM lp){
+    switch(m){
+        case WM_PAINT:{
+            PAINTSTRUCT ps; HDC dc=BeginPaint(hwnd,&ps);
+            tabBarPaint(hwnd,dc);
+            EndPaint(hwnd,&ps);
+            return 0; }
+        case WM_ERASEBKGND: return 1;
+        case WM_LBUTTONDOWN:{
+            int x=(short)LOWORD(lp), y=(short)HIWORD(lp);
+            bool close=false;
+            int idx=tabHitTest(hwnd,x,y,&close);
+            if(idx>=0){
+                if(close){ g_tabDownClose=idx; InvalidateRect(hwnd,nullptr,FALSE); }
+                else {
+                    tabSwitchTo(idx);
+                    // S-09: begin a potential drag (reorder) on the tab body.
+                    g_tabDragIdx=idx; g_tabDragX=x; g_tabDragY=y; g_topTabDragging=false;
+                    SetCapture(hwnd);
+                }
+            }
+            return 0; }
+        case WM_MOUSEMOVE:{
+            int x=(short)LOWORD(lp), y=(short)HIWORD(lp);
+            if(g_tabDragIdx>=0 && GetCapture()==hwnd){
+                if(!g_topTabDragging && (abs(x-g_tabDragX)>kTabDragThresh||abs(y-g_tabDragY)>kTabDragThresh))
+                    g_topTabDragging=true;
+                if(g_topTabDragging){
+                    // G-11: tear-off — the mouse left the tab bar window.
+                    POINT sp{x,y}; ClientToScreen(hwnd,&sp);
+                    RECT wr; GetWindowRect(hwnd,&wr);
+                    if(sp.x<wr.left || sp.x>wr.right || sp.y<wr.top || sp.y>wr.bottom){
+                        int dragged=g_tabDragIdx;
+                        g_tabDragIdx=-1; g_topTabDragging=false;
+                        ReleaseCapture();
+                        if(dragged>=0 && dragged<(int)g_tabs.size()) tearOffTab(dragged);
+                        return 0;
+                    }
+                    bool close=false;
+                    int over=tabHitTest(hwnd,x,y,&close);
+                    if(over>=0 && over!=g_tabDragIdx){
+                        int from=g_tabDragIdx;
+                        tabReorder(from,over);
+                        g_tabDragIdx=over;   // dragged tab now at `over`
+                    }
+                    SetCursor(LoadCursor(nullptr,IDC_SIZEALL));
+                }
+            }
+            bool close=false;
+            int idx=tabHitTest(hwnd,x,y,&close);
+            int nh=(close?-1:idx), nc=(close?idx:-1);
+            if(nh!=g_tabHover||nc!=g_tabHoverClose){
+                g_tabHover=nh; g_tabHoverClose=nc;
+                TRACKMOUSEEVENT tme{sizeof(tme),TME_LEAVE,hwnd,0};
+                TrackMouseEvent(&tme);
+                InvalidateRect(hwnd,nullptr,FALSE);
+            }
+            return 0; }
+        case WM_LBUTTONUP:{
+            int x=(short)LOWORD(lp), y=(short)HIWORD(lp);
+            bool close=false;
+            int idx=tabHitTest(hwnd,x,y,&close);
+            // S-09: finish a drag; otherwise handle the close-button click.
+            if(g_tabDragIdx>=0){
+                if(g_topTabDragging){
+                    // Drop-to-regroup: if the release point is over another tab's
+                    // group dot, adopt that tab's group; otherwise the live reorder
+                    // already applied. g_tabDragIdx is the dragged tab's new index.
+                    int dragged=g_tabDragIdx;
+                    int gtarget=tabGroupHitTest(x,y);
+                    if(gtarget>=0 && dragged>=0 && dragged<(int)g_tabs.size() && gtarget<(int)g_tabs.size()){
+                        g_tabs[dragged].group=g_tabs[gtarget].group;
+                    }
+                    g_tabDragIdx=-1; g_topTabDragging=false;
+                    ReleaseCapture();
+                    InvalidateRect(hwnd,nullptr,FALSE);
+                    return 0;
+                }
+                g_tabDragIdx=-1; g_topTabDragging=false;
+                ReleaseCapture();
+            }
+            if(idx>=0 && close && g_tabDownClose==idx){
+                tabClose(idx);
+            }
+            g_tabDownClose=-1;
+            InvalidateRect(hwnd,nullptr,FALSE);
+            return 0; }
+        case WM_CAPTURECHANGED:
+            g_tabDragIdx=-1; g_topTabDragging=false;
+            return 0;
+        case WM_RBUTTONDOWN:{
+            int x=(short)LOWORD(lp), y=(short)HIWORD(lp);
+            bool close=false;
+            int idx=tabHitTest(hwnd,x,y,&close);
+            if(idx<0) return 0;
+            // Select the clicked tab and show a context menu.
+            tabSwitchTo(idx);
+            HMENU m=CreatePopupMenu();
+            AppendMenuW(m,MF_STRING,41001,W(S_TAB_NEW).c_str());
+            AppendMenuW(m,MF_SEPARATOR,0,nullptr);
+            wchar_t grp[3][32]; int gid[4]={41002,41003,41004,41005};
+            const wchar_t* gl[]={L"组 1",L"组 2",L"组 3",L"组 4"};
+            int curGrp=g_tabs[idx].group;
+            for(int g=0;g<4;++g){ UINT fl=MF_STRING|((g+1==curGrp)?MF_CHECKED:0); AppendMenuW(m,fl,gid[g],gl[g]); }
+            AppendMenuW(m,MF_SEPARATOR,0,nullptr);
+            AppendMenuW(m,MF_STRING,41010,W(S_TAB_CLOSE).c_str());
+            POINT pt; GetCursorPos(&pt);
+            int cmd=TrackPopupMenu(m,TPM_RETURNCMD|TPM_RIGHTBUTTON,pt.x,pt.y,0,hwnd,nullptr);
+            DestroyMenu(m);
+            if(cmd==41001){ tabAdd(std::string()); }
+            else if(cmd>=41002&&cmd<=41005){ g_tabs[g_activeTab].group=cmd-41001; tabBarRefresh(); }
+            else if(cmd==41010){ tabClose(g_activeTab); }
+            return 0; }
+    }
+    return DefWindowProcW(hwnd,m,wp,lp);
+}
+
+// ---- Tab lifecycle ----
+// Add a new tab and switch to it. `name` is the tab title (session name).
+static int tabAdd(const std::string& name,int group){
+    ensureTab((int)g_tabs.size());   // append one more
+    int idx=(int)g_tabs.size()-1;
+    TabCtx& t=g_tabs[idx];
+    t.name=name; t.group=group;
+    tabSwitchTo(idx);
+    return idx;
+}
+// Close tab `i`. The active tab is kept valid (switch to a neighbour). Closing
+// the last tab keeps one blank tab so the window never ends up tab-less.
+static void tabClose(int i){
+    // S-09: guard the check+erase against the worker's g_workerTab (set under the
+    // same mutex). Never close a tab the worker is operating on: its Ftp/Sftp
+    // objects are live and the worker holds pointers into them via tabSwitch.
+    WaitForSingleObject(g_qMutex,INFINITE);
+    if(i<0||i>=(int)g_tabs.size()){ ReleaseMutex(g_qMutex); return; }
+    if(g_busy && g_workerTab==i){ ReleaseMutex(g_qMutex); return; }
+    if(g_tabs.size()<=1){ ReleaseMutex(g_qMutex); tabBarRefresh(); return; }
+    bool wasActive=(i==g_activeTab);
+    g_tabs.erase(g_tabs.begin()+i);
+    ReleaseMutex(g_qMutex);
+    if(wasActive){
+        if(i>=(int)g_tabs.size()) i=(int)g_tabs.size()-1;
+        if(i<0) i=0;
+        tabSwitchTo(i);
+    } else {
+        if(g_activeTab>=i) g_activeTab--;
+        tabBarRefresh();
+    }
+}
+// G-11: tear a tab out into its own window (a new process instance that
+// reconnects the same host, then the current tab closes). Reuses the
+// macdonald-09 cascade "-connect:" path; the secret travels via env only.
+static void tearOffTab(int idx){
+    if(idx<0||idx>=(int)g_tabs.size()) return;
+    TabCtx& t=g_tabs[idx];
+    if(t.host.empty()) return;
+    std::string arg=std::string("-connect:")+t.host+"|"+t.user+"||"+std::to_string(t.port)+"|"+t.proto;
+    setenv_local("CRAFTFTP_CASCADE_PASS",t.pass.c_str());
+    wchar_t selfw[MAX_PATH]; GetModuleFileNameW(nullptr,selfw,MAX_PATH);
+    std::wstring argw=utf8ToWide(arg);
+    ShellExecuteW(g_mainHwnd,L"open",selfw,argw.c_str(),nullptr,SW_SHOWNORMAL);
+    setenv_local("CRAFTFTP_CASCADE_PASS",nullptr);
+    logLine("Tore off tab into a new window: "+t.host);
+    tabClose(idx);   // the original window drops the tab
+}
+// S-09: drag-reorder a tab from index `from` to index `to` (clamped, no-op if
+// equal). Keeps the active tab's index consistent; never closes or deletes.
+static void tabReorder(int from,int to){
+    if(from<0||from>=(int)g_tabs.size()) return;
+    if(to<0) to=0;
+    if(to>=(int)g_tabs.size()) to=(int)g_tabs.size()-1;
+    if(from==to){ tabBarRefresh(); return; }
+    WaitForSingleObject(g_qMutex,INFINITE);
+    // Do not reorder a tab the worker is operating on (live pointers).
+    if(g_busy && g_workerTab==from){ ReleaseMutex(g_qMutex); tabBarRefresh(); return; }
+    TabCtx moved=std::move(g_tabs[from]);
+    g_tabs.erase(g_tabs.begin()+from);
+    g_tabs.insert(g_tabs.begin()+to,std::move(moved));
+    // Adjust the active index to keep pointing at the same tab.
+    if(g_activeTab==from) g_activeTab=to;
+    else {
+        if(from<to && g_activeTab>from && g_activeTab<=to) g_activeTab--;
+        else if(to<from && g_activeTab>=to && g_activeTab<from) g_activeTab++;
+    }
+    ReleaseMutex(g_qMutex);
+    tabSwitchTo(g_activeTab);
+}
+
+// Position/size the tab bar across the window width.
+static void tabBarLayout(HWND hwnd,int y,int h){
+    if(!g_tabBar) return;
+    RECT rc; GetClientRect(hwnd,&rc);
+    MoveWindow(g_tabBar,0,y,rc.right,h,TRUE);
+}
+
+// Rebuild the tab bar (called after tab add/close/switch).
+static void tabBarRefresh(){ if(g_tabBar) InvalidateRect(g_tabBar,nullptr,TRUE); }
+
+// Text for a tab: session name (or the host), prefixed by group label.
+static std::wstring tabLabel(int idx){
+    if(idx<0||idx>=(int)g_tabs.size()) return L"";
+    const TabCtx& t=g_tabs[idx];
+    std::wstring s=utf8ToWide(t.name);
+    if(s.empty() && !t.host.empty()) s=utf8ToWide(t.host);
+    if(s.empty()) s=L"(未连接)";
+    // Group is shown as a colored dot in tabBarPaint, not as a text prefix.
+    return s;
+}
+
+// Open a session in a NEW tab (independent connection). Switches to it, then
+// lets sessionConnect fill and connect it (it writes the active-tab aliases).
+static void tabNewFromSession(int idx,int group=0){
+    if(idx<0||idx>=(int)g_sessions.size()) return;
+    const Session& s=g_sessions[idx];
+    int t=tabAdd(s.name,group);
+    sessionConnect(idx);
+    (void)t;
+}

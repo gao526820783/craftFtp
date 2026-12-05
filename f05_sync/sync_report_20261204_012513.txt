@@ -1,0 +1,15 @@
+差异预览
+[1] a.txt	上传
+[2] b.txt	上传
+[3] edit.txt	上传
+[4] local_only.txt	上传
+[5] sub	上传
+[6] sub\s.txt	上传
+[7] sync	下载
+[8] sync/a.txt	下载
+[9] sync/c.txt	下载
+[10] sync/sub	下载
+[11] sync/sub/r.txt	下载
+
+
+Summary: 6 upload, 5 download, 0 delete, 0 conflict

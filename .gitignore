@@ -14,6 +14,11 @@
 /*.pdb
 /*.ilk
 /*.map
+# same build artifacts in subdirectories (e.g. third_party/zlib/*.obj)
+*.obj
+*.pdb
+*.ilk
+*.map
 
 # Debug/test logs and data
 /*.log
@@ -36,3 +41,6 @@
 # Windows reserved device name accidentally created by a "> nul" redirect.
 # Git cannot index it; keep it untracked instead of deleting it.
 /nul
+
+# Agent runtime scratch (session-local debug screenshots/scripts); not part of the project
+/.box-agent-scratch/

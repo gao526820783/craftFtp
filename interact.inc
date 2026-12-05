@@ -131,6 +131,34 @@ static void doSelectAll() {
     SetFocus(target);
 }
 
+// Compare two owner strings ("uid/gid oNNN") by their numeric UID then GID,
+// falling back to a plain string compare when either side doesn't parse.
+// Xftp sorts owners numerically: with a plain string compare "1000/0 644"
+// would sort before "999/0 644" (because '1' < '9'), which is wrong.
+static int cmpOwnerNumeric(const FileInfo& a, const FileInfo& b) {
+    unsigned long uidA = 0, gidA = 0, uidB = 0, gidB = 0;
+    char* endA = nullptr; char* endB = nullptr;
+    bool okA = false, okB = false;
+    uidA = strtoul(a.owner.c_str(), &endA, 10);
+    okA = (endA != a.owner.c_str());
+    uidB = strtoul(b.owner.c_str(), &endB, 10);
+    okB = (endB != b.owner.c_str());
+    if (okA && okB) {
+        if (uidA != uidB) return (uidA < uidB) ? -1 : 1;
+        // same UID: compare GID numerically past the '/'
+        while (*endA && *endA != '/') ++endA;
+        while (*endB && *endB != '/') ++endB;
+        if (*endA == '/' && *endB == '/') {
+            char* gA = nullptr; char* gB = nullptr;
+            gidA = strtoul(endA + 1, &gA, 10);
+            gidB = strtoul(endB + 1, &gB, 10);
+            if (gidA != gidB) return (gidA < gidB) ? -1 : 1;
+        }
+        return 0;   // numeric uid+gid equal -> let the name fallback handle it
+    }
+    return _stricmp(a.owner.c_str(), b.owner.c_str());
+}
+
 // ---- I-05 column sorting (directories first, then the clicked column) ----
 static void sortPane(HWND lv, std::vector<FileInfo>& items, int col, bool asc) {
     std::sort(items.begin(), items.end(), [&](const FileInfo& a, const FileInfo& b) {
@@ -144,7 +172,7 @@ static void sortPane(HWND lv, std::vector<FileInfo>& items, int col, bool asc) {
             case 3: r = a.date.compare(b.date); break;
             // 远程面板新增列：4=属性(符号权限串) 5=所有者/权限
             case 4: r = a.perms.compare(b.perms); break;
-            case 5: r = _stricmp(a.owner.c_str(), b.owner.c_str()); break;
+            case 5: r = cmpOwnerNumeric(a, b); break;   // 数字 UID/GID 比较（对齐 Xftp）
             default: r = _stricmp(a.name.c_str(), b.name.c_str()); break;
         }
         if (r == 0) r = _stricmp(a.name.c_str(), b.name.c_str());

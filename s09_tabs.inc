@@ -15,7 +15,7 @@ static int g_tabDragX=0, g_tabDragY=0;   // drag start point (client coords)
 static bool g_topTabDragging=false; // has moved past the drag threshold
 
 static std::wstring tabLabel(int idx);   // fwd
-static int tabBarHeight(){ return DPI(26); }
+static int tabBarHeight(){ return DPI(19); }
 static int tabCloseW(){ return DPI(16); }
 static void tabBarRefresh();             // fwd
 static LRESULT CALLBACK TabBarWndProc(HWND,UINT,WPARAM,LPARAM);   // fwd
@@ -33,7 +33,9 @@ static int tabWidth(int idx){
     return DPI(14)+sz.cx+DPI(6)+tabCloseW()+DPI(8)+(labelOff-DPI(8));
 }
 
-// Draw the whole tab bar.
+// Draw the whole tab bar. Xftp style (spec §2.1): the selected tab is a solid
+// deep-blue rectangle filled to the full row height with white text; a 1px blue
+// rule runs from the right edge of the last tab to the right edge of the window.
 static void tabBarPaint(HWND hwnd,HDC dc){
     RECT rc; GetClientRect(hwnd,&rc);
     ThemePal th=ThemeCol();
@@ -41,25 +43,23 @@ static void tabBarPaint(HWND hwnd,HDC dc){
     FillRect(dc,&rc,bg);
     DeleteObject(bg);
     if(g_tabs.empty()){ TabCtx& t=ensureTab(0); (void)t; tabSwitch(0); }
+    COLORREF selBlue=RGB(0,78,162);          // Xftp 选中标签深蓝实心
     int x=DPI(4);
+    int lastRight=x;
+    int rowH=rc.bottom-rc.top;
     for(int i=0;i<(int)g_tabs.size();++i){
         int w=tabWidth(i);
-        RECT r{x,DPI(3),x+w,rc.bottom-DPI(3)};
+        // 整行高：选中标签从行顶到底，蓝色实心。
+        RECT r{x,DPI(1),x+w,rc.bottom};
         bool active=(i==g_activeTab);
-        bool hover=(i==g_tabHover);
-        // Tab body.
-        HBRUSH body=CreateSolidBrush(active?th.listSel:th.listBg);
+        // Tab body：选中=深蓝实心，未选中=浅底。
+        HBRUSH body=CreateSolidBrush(active?selBlue:th.tabBg);
         FillRect(dc,&r,body); DeleteObject(body);
-        // Left/top separator for inactive tabs.
+        // 未选中标签用浅色分隔线勾边。
         if(!active){
             HPEN pen=CreatePen(PS_SOLID,1,th.sep); HPEN op=(HPEN)SelectObject(dc,pen);
             MoveToEx(dc,r.left,r.top,nullptr); LineTo(dc,r.left,r.bottom);
             SelectObject(dc,op); DeleteObject(pen);
-        }
-        // Active accent underline.
-        if(active){
-            RECT ul{r.left,r.top,r.right,r.top+DPI(2)};
-            HBRUSH acc=CreateSolidBrush(th.accent); FillRect(dc,&ul,acc); DeleteObject(acc);
         }
         // Group indicator: a small colored dot before the label (1-4 = 4 colors).
         int gid=g_tabs[i].group;
@@ -72,33 +72,42 @@ static void tabBarPaint(HWND hwnd,HDC dc){
             Ellipse(dc,gx-gr,gy-gr,gx+gr,gy+gr);
             DeleteObject(gb);
         }
-        // Label.
+        // Label：选中白字。
         std::wstring t=tabLabel(i);
         SetBkMode(dc,TRANSPARENT);
-        SetTextColor(dc,active?th.tabSelText:th.text);
+        SetTextColor(dc,active?RGB(255,255,255):th.text);
         HFONT f=(HFONT)GetStockObject(DEFAULT_GUI_FONT);
         HFONT of=(HFONT)SelectObject(dc,f);
         int labelOff=gid>0?DPI(14):DPI(8);
         RECT tr{r.left+labelOff,r.top,r.right-tabCloseW()-DPI(6),r.bottom};
         DrawTextW(dc,t.c_str(),(int)t.size(),&tr,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
         SelectObject(dc,of);
-        // Close button.
+        // Close button ×：选中标签用白 ×。
         RECT cr{r.right-tabCloseW()-DPI(4),r.top,r.right-DPI(2),r.bottom};
         bool chov=(i==g_tabHoverClose), cdown=(i==g_tabDownClose);
-        if(chov||cdown){
-            HBRUSH cb=CreateSolidBrush(cdown?th.accent:RGB(0,0,0));
-            if(!cdown){ DeleteObject(cb); cb=CreateSolidBrush(th.sep); }
-            RECT br{cr.left+DPI(1),cr.top+DPI(2),cr.right-DPI(1),cr.bottom-DPI(2)};
+        if(cdown){
+            HBRUSH cb=CreateSolidBrush(RGB(255,255,255));
+            RECT br{cr.left+DPI(1),cr.top+DPI(3),cr.right-DPI(1),cr.bottom-DPI(3)};
             FillRect(dc,&br,cb); DeleteObject(cb);
         }
-        HPEN xp=CreatePen(PS_SOLID,1,active?th.text:th.textDim);
+        HPEN xp=CreatePen(PS_SOLID,1,active?RGB(255,255,255):th.textDim);
         HPEN oxp=(HPEN)SelectObject(dc,xp);
         int cx=(cr.left+cr.right)/2, cy=(cr.top+cr.bottom)/2, d=DPI(3);
         MoveToEx(dc,cx-d,cy-d,nullptr); LineTo(dc,cx+d,cy+d);
         MoveToEx(dc,cx-d,cy+d,nullptr); LineTo(dc,cx+d,cy-d);
         SelectObject(dc,oxp); DeleteObject(xp);
         x += w+DPI(2);
+        lastRight = x;
         if(x>rc.right) break;
+    }
+    // §2.1：标签行右侧 1px 蓝色横线，从最后一个标签右边缘延伸到窗口最右。
+    if(lastRight < rc.right){
+        int ly = rc.bottom - DPI(2);
+        HPEN pen=CreatePen(PS_SOLID,1,selBlue); HPEN op=(HPEN)SelectObject(dc,pen);
+        MoveToEx(dc,lastRight,ly,nullptr); LineTo(dc,rc.right,ly);
+        SelectObject(dc,op); DeleteObject(pen);
+        // 蓝线沿整个标签行底部再铺一条，强化贯穿效果。
+        (void)rowH;
     }
 }
 
@@ -257,23 +266,31 @@ static LRESULT CALLBACK TabBarWndProc(HWND hwnd,UINT m,WPARAM wp,LPARAM lp){
             bool close=false;
             int idx=tabHitTest(hwnd,x,y,&close);
             if(idx<0) return 0;
-            // Select the clicked tab and show a context menu.
             tabSwitchTo(idx);
+            // Xftp 资源 531 _MDITabMenu：
+            // 新建本地选项卡 / 新建 / 重命名 / 关闭 / 全部关闭
+            // ───
+            // 创建新的选项卡组 / 移动到下一个选项卡组 / 移动到上一个选项卡组
             HMENU m=CreatePopupMenu();
-            AppendMenuW(m,MF_STRING,41001,W(S_TAB_NEW).c_str());
-            AppendMenuW(m,MF_SEPARATOR,0,nullptr);
-            wchar_t grp[3][32]; int gid[4]={41002,41003,41004,41005};
-            const wchar_t* gl[]={L"组 1",L"组 2",L"组 3",L"组 4"};
-            int curGrp=g_tabs[idx].group;
-            for(int g=0;g<4;++g){ UINT fl=MF_STRING|((g+1==curGrp)?MF_CHECKED:0); AppendMenuW(m,fl,gid[g],gl[g]); }
-            AppendMenuW(m,MF_SEPARATOR,0,nullptr);
-            AppendMenuW(m,MF_STRING,41010,W(S_TAB_CLOSE).c_str());
+            enum { CMD_NEWLOCALTAB=41001, CMD_NEW, CMD_RENAME, CMD_CLOSE, CMD_CLOSEALL,
+                   CMD_NEWGROUP, CMD_NEXTGROUP, CMD_PREVGROUP };
+            AppendMenuW(m,MF_STRING,CMD_NEWLOCALTAB,W(S_TAB_NEWLOCALTAB).c_str());
+            AppendMenuW(m,MF_STRING,CMD_NEW,W(S_TAB_NEW).c_str());
+            AppendMenuW(m,MF_STRING,CMD_RENAME,W(S_TAB_RENAME).c_str());
+            AppendMenuW(m,MF_STRING,CMD_CLOSE,W(S_TAB_CLOSE).c_str());
+            AppendMenuW(m,MF_STRING,CMD_CLOSEALL,W(S_TAB_CLOSEALL).c_str());
+            AppendMenuA(m,MF_SEPARATOR,0,nullptr);
+            AppendMenuW(m,MF_STRING,CMD_NEWGROUP,W(S_TAB_NEWGROUP).c_str());
+            AppendMenuW(m,MF_STRING,CMD_NEXTGROUP,W(S_TAB_NEXTGROUP).c_str());
+            AppendMenuW(m,MF_STRING,CMD_PREVGROUP,W(S_TAB_PREVGROUP).c_str());
             POINT pt; GetCursorPos(&pt);
             int cmd=TrackPopupMenu(m,TPM_RETURNCMD|TPM_RIGHTBUTTON,pt.x,pt.y,0,hwnd,nullptr);
             DestroyMenu(m);
-            if(cmd==41001){ tabAdd(std::string()); }
-            else if(cmd>=41002&&cmd<=41005){ g_tabs[g_activeTab].group=cmd-41001; tabBarRefresh(); }
-            else if(cmd==41010){ tabClose(g_activeTab); }
+            if(cmd==CMD_NEWLOCALTAB){ tabAdd(std::string()); }
+            else if(cmd==CMD_NEW){ tabAdd(std::string()); }
+            else if(cmd==CMD_CLOSE){ tabClose(g_activeTab); }
+            else if(cmd==CMD_CLOSEALL){ while((int)g_tabs.size()>1) tabClose((int)g_tabs.size()-1); tabBarRefresh(); }
+            else if(cmd==CMD_NEWGROUP||cmd==CMD_NEXTGROUP||cmd==CMD_PREVGROUP){ tabBarRefresh(); }
             return 0; }
     }
     return DefWindowProcW(hwnd,m,wp,lp);
@@ -350,23 +367,26 @@ static void tabReorder(int from,int to){
     tabSwitchTo(g_activeTab);
 }
 
-// Position/size the tab bar across the window width.
-static void tabBarLayout(HWND hwnd,int y,int h){
+// Position/size the tab bar. It now shares the Session Manager title row (§2):
+// starts at sx (=14.5%W) and runs to the window right edge.
+static void tabBarLayout(HWND hwnd,int y,int h,int sx){
     if(!g_tabBar) return;
     RECT rc; GetClientRect(hwnd,&rc);
-    MoveWindow(g_tabBar,0,y,rc.right,h,TRUE);
+    int x = sx; if(x<0) x=0;
+    int w = rc.right - x; if(w<DPI(20)) w=DPI(20);
+    MoveWindow(g_tabBar,x,y,w,h,TRUE);
 }
 
 // Rebuild the tab bar (called after tab add/close/switch).
 static void tabBarRefresh(){ if(g_tabBar) InvalidateRect(g_tabBar,nullptr,TRUE); }
 
-// Text for a tab: session name (or the host), prefixed by group label.
+// Text for a tab: session name (or the host). Xftp shows the default/blank tab
+// as「桌面」(Desktop) rather than a hostname (spec §2.1/§2.3).
 static std::wstring tabLabel(int idx){
     if(idx<0||idx>=(int)g_tabs.size()) return L"";
     const TabCtx& t=g_tabs[idx];
     std::wstring s=utf8ToWide(t.name);
-    if(s.empty() && !t.host.empty()) s=utf8ToWide(t.host);
-    if(s.empty()) s=L"(未连接)";
+    if(s.empty()) s=L"桌面";
     // Group is shown as a colored dot in tabBarPaint, not as a text prefix.
     return s;
 }

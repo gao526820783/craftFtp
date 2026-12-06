@@ -50,7 +50,7 @@ enum {
   S_SESSIONS, S_ALLSESSIONS, S_LOCALPANE, S_REMOTEPANE,
   // bottom tabs / queue columns
   S_TAB_TRANSFER, S_TAB_LOG,
-  S_Q_FILE, S_Q_STATUS, S_Q_PROGRESS, S_Q_SIZE, S_Q_LOCALPATH, S_Q_REMOTEPATH,
+  S_Q_FILE, S_Q_STATUS, S_Q_PROGRESS, S_Q_SIZE, S_Q_LOCALPATH, S_Q_DIR, S_Q_REMOTEPATH,
   S_Q_SPEED, S_Q_ETAREMAIN, S_Q_ELAPSED,
   S_QSTATE_QUEUED, S_QSTATE_ACTIVE, S_QSTATE_DONE, S_QSTATE_ERROR,
   S_QDIR_UP, S_QDIR_DOWN,
@@ -102,6 +102,42 @@ enum {
   S_XSHELL_IMPORT, S_SHELL_INSTALL, S_SHELL_UNINSTALL,
   // G-14 remote directory size calculation
   S_DIRSIZE,
+  // Xftp hint bar
+  S_HINTBAR,
+  // Xftp 8 主菜单树对齐（资源 133）
+  S_FILE_NEW, S_FILE_NEWLOCALTAB, S_FILE_OPEN, S_FILE_CLOSE,
+  S_FILE_IMPORT, S_FILE_EXPORT, S_FILE_THIRDIMPORT,
+  S_FILE_DEFAULTPROPS, S_FILE_RECENT, S_FILE_RECENT_NONE,
+  S_EDIT_FIND,
+  S_VIEW_TOOLBAR, S_VIEW_MENUBAR, S_VIEW_STDBAR, S_VIEW_QCBAR,
+  S_VIEW_LINKBAR, S_VIEW_LOCKBAR, S_VIEW_STATUSBAR,
+  S_VIEW_THEME, S_VIEW_THEME_CURRENT,
+  S_VIEW_BIGICON, S_VIEW_ICON, S_VIEW_LIST, S_VIEW_DETAILS,
+  S_VIEW_ICONARRANGE, S_ARRANGE_NAME, S_ARRANGE_TYPE, S_ARRANGE_SIZE, S_ARRANGE_DATE,
+  S_CMD_RIGHT, S_CMD_LEFT, S_CMD_XFERMODE,
+  S_CMD_ASCII, S_CMD_BINARY, S_CMD_AUTO,
+  S_CMD_NEW, S_CMD_NEWFILE, S_CMD_FTPCMD,
+  S_TOOL_HOSTKEY, S_TOOL_USERKEY, S_TOOL_KEYWIZ, S_TOOL_XAGENT,
+  S_TOOL_AUTHPROFILE, S_TOOL_MASTERPASS, S_TOOL_SCHEDULE, S_TOOL_SYNC,
+  S_TOOL_USERDATA, S_TOOL_LANGUAGE, S_TOOL_OPTIONS,
+  S_WIN_NEWXFER, S_WIN_NEWTERM, S_WIN_NEWTABGROUP, S_WIN_CLOSEALL,
+  S_HELP_CONTENTS, S_HELP_PDF, S_HELP_WEB, S_HELP_SUPPORT,
+  S_HELP_FEEDBACK, S_HELP_UPDATE, S_HELP_LICENSE,
+  // 右键菜单对齐（资源 362/365/375/531/369/353）
+  S_CTX_DOWNLOADDEF, S_CTX_OPEN, S_CTX_NOTEPAD, S_CTX_COPYPATH,
+  S_CTX_ENQUEUE, S_CTX_UPLOADALL, S_CTX_NEWWIN, S_CTX_OTHERPROG,
+  S_CTX_OPENALL, S_CTX_OPENEXPLORER, S_CTX_COPYDIRPATH,
+  S_CTX_NEWSITE, S_CTX_NEWFOLDER, S_CTX_BOOKMARK, S_CTX_BOOKMARKMGR,
+  S_CTX_ADDBOOKMARK, S_CTX_EXPANDALL, S_CTX_COLLAPSEALL, S_CTX_PROPANE,
+  S_CTX_RECONNECT, S_CTX_HIDEBAR, S_CTX_TABNEWGROUP, S_CTX_TABNEXTGROUP,
+  S_CTX_TABPREVGROUP, S_CTX_LOGTOGGLE,
+  S_Q_NOWDOWN, S_Q_PAUSEALL, S_Q_RESUMEALL, S_Q_CANCEL, S_Q_CANCELALL,
+  S_Q_DELDONE, S_Q_RESTARTFAIL, S_Q_RETRANSFER, S_Q_QSTATUS, S_Q_AFTER,
+  S_Q_AFTER_NONE, S_Q_AFTER_DISC, S_Q_AFTER_LOGOFF, S_Q_AFTER_SHUT,
+  S_CTX_TRANSFER, S_CTX_QUEUE,
+  // 标签右键（资源 531）
+  S_TAB_NEWLOCALTAB, S_TAB_RENAME, S_TAB_CLOSEALL,
+  S_TAB_NEWGROUP, S_TAB_NEXTGROUP, S_TAB_PREVGROUP,
   S_COUNT // sentinel
 };
 // UTF-8 string tables. L(k) returns the active-language UTF-8 string.
@@ -241,7 +277,8 @@ static const char* S_ZH[S_COUNT]={
   /*S_Q_PROGRESS*/"进度",
   /*S_Q_SIZE*/"大小",
   /*S_Q_LOCALPATH*/"本地路径",
-  /*S_Q_REMOTEPATH*/"<-> 远程路径",
+  /*S_Q_DIR*/"  <-->",
+  /*S_Q_REMOTEPATH*/"远程路径",
   /*S_Q_SPEED*/"速度",
   /*S_Q_ETAREMAIN*/"估计剩余...",
   /*S_Q_ELAPSED*/"经过时间",
@@ -375,6 +412,116 @@ static const char* S_ZH[S_COUNT]={
   /*S_SHELL_INSTALL*/"启用资源管理器「用 craftFtp 上传」",
   /*S_SHELL_UNINSTALL*/"禁用资源管理器「用 craftFtp 上传」",
   /*S_DIRSIZE*/"计算目录大小",
+  /*S_HINTBAR*/"要添加当前会话，点击左侧的箭头按钮。",
+  // Xftp 8 主菜单树（中文）
+  /*S_FILE_NEW*/"新建（远程会话）(&N)",
+  /*S_FILE_NEWLOCALTAB*/"新建本地选项卡(&L)",
+  /*S_FILE_OPEN*/"打开(&O)",
+  /*S_FILE_CLOSE*/"关闭(&C)",
+  /*S_FILE_IMPORT*/"导入会话(&I)...",
+  /*S_FILE_EXPORT*/"导出会话(&E)...",
+  /*S_FILE_THIRDIMPORT*/"第三方导入(&T)...",
+  /*S_FILE_DEFAULTPROPS*/"默认会话属性(&D)",
+  /*S_FILE_RECENT*/"最近的会话(&R)",
+  /*S_FILE_RECENT_NONE*/"(无)",
+  /*S_EDIT_FIND*/"搜索(&S)\tCtrl+F",
+  /*S_VIEW_TOOLBAR*/"工具栏(&T)",
+  /*S_VIEW_MENUBAR*/"菜单栏(&M)",
+  /*S_VIEW_STDBAR*/"标准工具栏(&S)",
+  /*S_VIEW_QCBAR*/"显示“快速连接”栏(&Q)",
+  /*S_VIEW_LINKBAR*/"链接栏(&L)",
+  /*S_VIEW_LOCKBAR*/"锁定工具栏(&K)",
+  /*S_VIEW_STATUSBAR*/"状态栏(&B)",
+  /*S_VIEW_THEME*/"主题(&H)",
+  /*S_VIEW_THEME_CURRENT*/"<< 当前主题 >>",
+  /*S_VIEW_BIGICON*/"大图标(&G)",
+  /*S_VIEW_ICON*/"图标(&I)",
+  /*S_VIEW_LIST*/"列表(&L)",
+  /*S_VIEW_DETAILS*/"详细信息(&D)",
+  /*S_VIEW_ICONARRANGE*/"图标排列方式(&A)",
+  /*S_ARRANGE_NAME*/"依名排列(&N)",
+  /*S_ARRANGE_TYPE*/"依类型排列(&T)",
+  /*S_ARRANGE_SIZE*/"依大小排列(&S)",
+  /*S_ARRANGE_DATE*/"依日期排列(&D)",
+  /*S_CMD_RIGHT*/"向右传输(&R)",
+  /*S_CMD_LEFT*/"向左传输(&L)",
+  /*S_CMD_XFERMODE*/"迁移类型(&T):",
+  /*S_CMD_ASCII*/"ASCII(&A)",
+  /*S_CMD_BINARY*/"二进制(&B)",
+  /*S_CMD_AUTO*/"自动(&U)",
+  /*S_CMD_NEW*/"新建(&N):",
+  /*S_CMD_NEWFILE*/"新建文件(&F)",
+  /*S_CMD_FTPCMD*/"FTP Command(&F)",
+  /*S_TOOL_HOSTKEY*/"主机密钥管理者(&H)",
+  /*S_TOOL_USERKEY*/"用户密钥管理者(&U)",
+  /*S_TOOL_KEYWIZ*/"新建用户密钥向导(&W)",
+  /*S_TOOL_XAGENT*/"外部终端(&X)",
+  /*S_TOOL_AUTHPROFILE*/"身份验证配置文件(&F)...",
+  /*S_TOOL_MASTERPASS*/"设置主密码(&M)",
+  /*S_TOOL_SCHEDULE*/"传输预订(&T)",
+  /*S_TOOL_SYNC*/"同步文件夹(&Y)",
+  /*S_TOOL_USERDATA*/"更改用户数据文件夹(&D)",
+  /*S_TOOL_LANGUAGE*/"设置界面语言(&L)",
+  /*S_TOOL_OPTIONS*/"选项(&O)...",
+  /*S_WIN_NEWXFER*/"新建文件传输(&F)",
+  /*S_WIN_NEWTERM*/"新建终端(&T)",
+  /*S_WIN_NEWTABGROUP*/"新建垂直选项卡组(&V)",
+  /*S_WIN_CLOSEALL*/"全部关闭(&A)",
+  /*S_HELP_CONTENTS*/"craftFtp 帮助(&H)",
+  /*S_HELP_PDF*/"帮助 PDF(&P)",
+  /*S_HELP_WEB*/"网页(&W)",
+  /*S_HELP_SUPPORT*/"技术支持(&S)",
+  /*S_HELP_FEEDBACK*/"反馈(&F)",
+  /*S_HELP_UPDATE*/"检查更新(&U)",
+  /*S_HELP_LICENSE*/"注册许可证(&L)",
+  // 右键菜单（中文）
+  /*S_CTX_DOWNLOADDEF*/"下载到默认文件夹(&F)",
+  /*S_CTX_OPEN*/"打开(&O)",
+  /*S_CTX_NOTEPAD*/"用记事本编辑(&E)",
+  /*S_CTX_COPYPATH*/"复制路径(&Y)",
+  /*S_CTX_ENQUEUE*/"队列(&Q)",
+  /*S_CTX_UPLOADALL*/"上载全部远程会话(&A)",
+  /*S_CTX_NEWWIN*/"在新窗口中打开(&W)",
+  /*S_CTX_OTHERPROG*/"用其他程序打开(&P)",
+  /*S_CTX_OPENALL*/"打开此文件夹中的全部会话(&L)",
+  /*S_CTX_OPENEXPLORER*/"在资源管理器中打开文件夹(&E)",
+  /*S_CTX_COPYDIRPATH*/"复制文件夹路径(&C)",
+  /*S_CTX_NEWSITE*/"会话(&S)...",
+  /*S_CTX_NEWFOLDER*/"文件夹(&F)",
+  /*S_CTX_BOOKMARK*/"书签(&B)",
+  /*S_CTX_BOOKMARKMGR*/"书签管理器(&M)",
+  /*S_CTX_ADDBOOKMARK*/"添加书签(&A)",
+  /*S_CTX_EXPANDALL*/"展开全部(&X)",
+  /*S_CTX_COLLAPSEALL*/"全部收缩(&P)",
+  /*S_CTX_PROPANE*/"显示属性窗格(&H)",
+  /*S_CTX_RECONNECT*/"重新连接(&R)",
+  /*S_CTX_HIDEBAR*/"隐藏会话栏(&H)",
+  /*S_CTX_TABNEWGROUP*/"创建新的选项卡组(&N)",
+  /*S_CTX_TABNEXTGROUP*/"移动到下一个选项卡组(&M)",
+  /*S_CTX_TABPREVGROUP*/"移动到上一个选项卡组(&P)",
+  /*S_CTX_LOGTOGGLE*/"切换日志窗口(&L)",
+  /*S_Q_NOWDOWN*/"现在下载(&N)",
+  /*S_Q_PAUSEALL*/"暂停全部传输(&U)",
+  /*S_Q_RESUMEALL*/"继续全部传输(&M)",
+  /*S_Q_CANCEL*/"取消转移(&C)",
+  /*S_Q_CANCELALL*/"取消全部传输(&A)",
+  /*S_Q_DELDONE*/"删除已完成的传输(&D)",
+  /*S_Q_RESTARTFAIL*/"重新启动全部失败的传输(&F)",
+  /*S_Q_RETRANSFER*/"再转移(&T)",
+  /*S_Q_QSTATUS*/"传输状态(&S)",
+  /*S_Q_AFTER*/"全部传输完成后执行操作(&C):",
+  /*S_Q_AFTER_NONE*/"不采取任何措施(&N)",
+  /*S_Q_AFTER_DISC*/"断开(&D)",
+  /*S_Q_AFTER_LOGOFF*/"注销(&L)",
+  /*S_Q_AFTER_SHUT*/"关机(&S)",
+  /*S_CTX_TRANSFER*/"传输(&T)",
+  /*S_CTX_QUEUE*/"队列(&Q)",
+  /*S_TAB_NEWLOCALTAB*/"新建本地选项卡(&L)",
+  /*S_TAB_RENAME*/"重命名(&R)",
+  /*S_TAB_CLOSEALL*/"全部关闭(&A)",
+  /*S_TAB_NEWGROUP*/"创建新的选项卡组(&N)",
+  /*S_TAB_NEXTGROUP*/"移动到下一个选项卡组(&M)",
+  /*S_TAB_PREVGROUP*/"移动到上一个选项卡组(&P)",
 };
 static const char* S_EN[S_COUNT]={
   /*S_FILE*/"&File",
@@ -512,7 +659,8 @@ static const char* S_EN[S_COUNT]={
   /*S_Q_PROGRESS*/"Progress",
   /*S_Q_SIZE*/"Size",
   /*S_Q_LOCALPATH*/"Local Path",
-  /*S_Q_REMOTEPATH*/"<-> Remote Path",
+  /*S_Q_DIR*/"  <-->",
+  /*S_Q_REMOTEPATH*/"Remote Path",
   /*S_Q_SPEED*/"Speed",
   /*S_Q_ETAREMAIN*/"ETA Remaining...",
   /*S_Q_ELAPSED*/"Elapsed",
@@ -646,6 +794,116 @@ static const char* S_EN[S_COUNT]={
   /*S_SHELL_INSTALL*/"Enable Explorer \"Upload with craftFtp\"",
   /*S_SHELL_UNINSTALL*/"Disable Explorer \"Upload with craftFtp\"",
   /*S_DIRSIZE*/"Calculate Directory Size",
+  /*S_HINTBAR*/"To add the current session, click the arrow button on the left.",
+  // Xftp 8 main menu tree (English)
+  /*S_FILE_NEW*/"&New (Remote Session)",
+  /*S_FILE_NEWLOCALTAB*/"New &Local Tab",
+  /*S_FILE_OPEN*/"&Open",
+  /*S_FILE_CLOSE*/"&Close",
+  /*S_FILE_IMPORT*/"&Import Session...",
+  /*S_FILE_EXPORT*/"&Export Session...",
+  /*S_FILE_THIRDIMPORT*/"Import from &Third Party...",
+  /*S_FILE_DEFAULTPROPS*/"&Default Session Properties",
+  /*S_FILE_RECENT*/"&Recent Sessions",
+  /*S_FILE_RECENT_NONE*/"(None)",
+  /*S_EDIT_FIND*/"&Search\tCtrl+F",
+  /*S_VIEW_TOOLBAR*/"&Toolbars",
+  /*S_VIEW_MENUBAR*/"&Menu Bar",
+  /*S_VIEW_STDBAR*/"&Standard Toolbar",
+  /*S_VIEW_QCBAR*/"Show \"&Quick Connect\" Bar",
+  /*S_VIEW_LINKBAR*/"&Link Bar",
+  /*S_VIEW_LOCKBAR*/"Loc&k Toolbars",
+  /*S_VIEW_STATUSBAR*/"Status &Bar",
+  /*S_VIEW_THEME*/"&Theme",
+  /*S_VIEW_THEME_CURRENT*/"<< Current Theme >>",
+  /*S_VIEW_BIGICON*/"&Large Icons",
+  /*S_VIEW_ICON*/"&Icons",
+  /*S_VIEW_LIST*/"&List",
+  /*S_VIEW_DETAILS*/"&Details",
+  /*S_VIEW_ICONARRANGE*/"&Arrange Icons By",
+  /*S_ARRANGE_NAME*/"By &Name",
+  /*S_ARRANGE_TYPE*/"By &Type",
+  /*S_ARRANGE_SIZE*/"By &Size",
+  /*S_ARRANGE_DATE*/"By &Date",
+  /*S_CMD_RIGHT*/"Transfer &Right",
+  /*S_CMD_LEFT*/"Transfer &Left",
+  /*S_CMD_XFERMODE*/"Transfer &Type:",
+  /*S_CMD_ASCII*/"&ASCII",
+  /*S_CMD_BINARY*/"&Binary",
+  /*S_CMD_AUTO*/"&Auto",
+  /*S_CMD_NEW*/"&New:",
+  /*S_CMD_NEWFILE*/"New &File",
+  /*S_CMD_FTPCMD*/"&FTP Command",
+  /*S_TOOL_HOSTKEY*/"&Host Key Manager",
+  /*S_TOOL_USERKEY*/"&User Key Manager",
+  /*S_TOOL_KEYWIZ*/"New User Key &Wizard",
+  /*S_TOOL_XAGENT*/"External Terminal (&Xagent)",
+  /*S_TOOL_AUTHPROFILE*/"Authentication Profile (&F)...",
+  /*S_TOOL_MASTERPASS*/"Set &Master Password",
+  /*S_TOOL_SCHEDULE*/"&Scheduled Transfer",
+  /*S_TOOL_SYNC*/"Synchronize &Folder",
+  /*S_TOOL_USERDATA*/"Change &User Data Folder",
+  /*S_TOOL_LANGUAGE*/"Set &Interface Language",
+  /*S_TOOL_OPTIONS*/"&Options...",
+  /*S_WIN_NEWXFER*/"New &File Transfer",
+  /*S_WIN_NEWTERM*/"New &Terminal",
+  /*S_WIN_NEWTABGROUP*/"New &Vertical Tab Group",
+  /*S_WIN_CLOSEALL*/"Close &All",
+  /*S_HELP_CONTENTS*/"craftFtp &Help",
+  /*S_HELP_PDF*/"Help &PDF",
+  /*S_HELP_WEB*/"&Web",
+  /*S_HELP_SUPPORT*/"Technical &Support",
+  /*S_HELP_FEEDBACK*/"&Feedback",
+  /*S_HELP_UPDATE*/"Check for &Updates",
+  /*S_HELP_LICENSE*/"&Register License",
+  // Right-click menus (English)
+  /*S_CTX_DOWNLOADDEF*/"Download to &Default Folder",
+  /*S_CTX_OPEN*/"&Open",
+  /*S_CTX_NOTEPAD*/"Edit with &Notepad",
+  /*S_CTX_COPYPATH*/"Cop&y Path",
+  /*S_CTX_ENQUEUE*/"&Queue",
+  /*S_CTX_UPLOADALL*/"Upload to All &Remote Sessions",
+  /*S_CTX_NEWWIN*/"Open in New &Window",
+  /*S_CTX_OTHERPROG*/"Open with Other &Program",
+  /*S_CTX_OPENALL*/"Open &All Sessions in This Folder",
+  /*S_CTX_OPENEXPLORER*/"Open Folder in E&xplorer",
+  /*S_CTX_COPYDIRPATH*/"&Copy Folder Path",
+  /*S_CTX_NEWSITE*/"&Session...",
+  /*S_CTX_NEWFOLDER*/"&Folder",
+  /*S_CTX_BOOKMARK*/"&Bookmarks",
+  /*S_CTX_BOOKMARKMGR*/"Bookmark &Manager",
+  /*S_CTX_ADDBOOKMARK*/"&Add Bookmark",
+  /*S_CTX_EXPANDALL*/"E&xpand All",
+  /*S_CTX_COLLAPSEALL*/"Colla&pse All",
+  /*S_CTX_PROPANE*/"Show Properties &Pane",
+  /*S_CTX_RECONNECT*/"&Reconnect",
+  /*S_CTX_HIDEBAR*/"&Hide Session Bar",
+  /*S_CTX_TABNEWGROUP*/"&New Tab Group",
+  /*S_CTX_TABNEXTGROUP*/"&Move to Next Tab Group",
+  /*S_CTX_TABPREVGROUP*/"Move to &Previous Tab Group",
+  /*S_CTX_LOGTOGGLE*/"&Toggle Log Window",
+  /*S_Q_NOWDOWN*/"Download &Now",
+  /*S_Q_PAUSEALL*/"Pause All Transfers(&U)",
+  /*S_Q_RESUMEALL*/"Resume All Transfers(&M)",
+  /*S_Q_CANCEL*/"&Cancel Transfer",
+  /*S_Q_CANCELALL*/"Cancel &All Transfers",
+  /*S_Q_DELDONE*/"&Delete Completed Transfers",
+  /*S_Q_RESTARTFAIL*/"Restart &All Failed Transfers",
+  /*S_Q_RETRANSFER*/"Re-transfer(&T)",
+  /*S_Q_QSTATUS*/"Transfer &Status",
+  /*S_Q_AFTER*/"After All Transfers(&C):",
+  /*S_Q_AFTER_NONE*/"&No Action",
+  /*S_Q_AFTER_DISC*/"&Disconnect",
+  /*S_Q_AFTER_LOGOFF*/"&Log Off",
+  /*S_Q_AFTER_SHUT*/"&Shut Down",
+  /*S_CTX_TRANSFER*/"&Transfer",
+  /*S_CTX_QUEUE*/"&Queue",
+  /*S_TAB_NEWLOCALTAB*/"New &Local Tab",
+  /*S_TAB_RENAME*/"&Rename",
+  /*S_TAB_CLOSEALL*/"Close &All",
+  /*S_TAB_NEWGROUP*/"&New Tab Group",
+  /*S_TAB_NEXTGROUP*/"&Move to Next Tab Group",
+  /*S_TAB_PREVGROUP*/"Move to &Previous Tab Group",
 };
 static const char* L(int k){ return g_lang==LANG_ZH ? S_ZH[k] : S_EN[k]; }
 // Generic UTF-8 <-> UTF-16 helpers for file names / paths (not just UI keys).
@@ -678,110 +936,152 @@ static Lang DetectSystemLang(){
     return (pri==LANG_CHINESE||pri==0x04)? LANG_ZH : LANG_EN;
 }
 // ---- BuildLangMenu: construct the full menu bar from L() strings ----
+// Xftp 8 资源 133 逐项对齐（P0）。craftFtp 扩展项保留处理器但归入对应子菜单，
+// 不再作为独立顶层项。文案/顺序/分隔线以 Xftp 为准。
 static HMENU BuildLangMenu(HWND hwnd){
     if(GetMenu(hwnd)) DestroyMenu(GetMenu(hwnd));
     HMENU mb=CreateMenu();
+    HMENU m;
 
-    // File — I-01: "Connect..." must open the connection dialog, not Settings.
-    HMENU m=CreatePopupMenu();
+    // ===== 文件(F) — Xftp: 新建/新建本地选项卡/打开/关闭 | 导入/导出/第三方 |
+    //       属性/默认会话属性 | 最近的会话 | 退出
+    m=CreatePopupMenu();
+    AppendMenuW(m,MF_STRING,IDM_FILE_NEW,W(S_FILE_NEW).c_str());
+    AppendMenuW(m,MF_STRING,IDM_FILE_NEWLOCALTAB,W(S_FILE_NEWLOCALTAB).c_str());
     AppendMenuW(m,MF_STRING,IDM_CONNECTDLG,W(S_CONNECTMENU).c_str());
-    AppendMenuW(m,MF_STRING,IDM_NEWSESSION,W(S_NEWSESSION).c_str());
-    AppendMenuW(m,MF_STRING,IDM_DISCONNECT,W(S_DISCONNECTM).c_str());
-    // macdonald-04 收藏夹子菜单：动态列出已收藏站点，一键连接
-    // (g_favLabels 与 g_sessions 同索引；未收藏项为空串。ID+i 直接映射会话索引)
-    {
-        HMENU bm=CreatePopupMenu();
-        int favCount=0;
-        for(size_t i=0;i<g_favLabels.size();++i){
-            if(g_favLabels[i].empty()) continue;   // 未收藏项
-            // P2#30: the command-id range 4130..4149 holds at most 20 entries. The
-            // old loop kept going and the 21st bookmark collided with IDM_MASTER
-            // (4160) and friends, silently firing an unrelated command.
-            if(favCount>=IDM_BOOKMARK_MAX) break;
-            AppendMenuW(bm,MF_STRING,IDM_BOOKMARK_CONN+(int)i,g_favLabels[i].c_str());
-            ++favCount;
-        }
-        if(favCount==IDM_BOOKMARK_MAX) AppendMenuW(bm,MF_STRING|MF_GRAYED,0,L"(only the first 20 are listed)");
-        if(favCount==0) AppendMenuW(bm,MF_STRING,0,W(S_BOOKMARK_NONE).c_str());
-        AppendMenuA(m,MF_SEPARATOR,0,nullptr);
-        AppendMenuW(m,MF_POPUP,(UINT_PTR)bm,W(S_BOOKMARK).c_str());
-    }
+    AppendMenuW(m,MF_STRING,IDM_FILE_OPEN,W(S_FILE_OPEN).c_str());
+    AppendMenuW(m,MF_STRING,IDM_FILE_CLOSE,W(S_FILE_CLOSE).c_str());
+    AppendMenuA(m,MF_SEPARATOR,0,nullptr);
+    AppendMenuW(m,MF_STRING,IDM_FILE_IMPORT,W(S_FILE_IMPORT).c_str());   // 复用 Xshell 导入
+    AppendMenuW(m,MF_STRING,IDM_FILE_EXPORT,W(S_FILE_EXPORT).c_str());
+    AppendMenuW(m,MF_STRING,IDM_FILE_THIRDIMPORT,W(S_FILE_THIRDIMPORT).c_str());
+    AppendMenuA(m,MF_SEPARATOR,0,nullptr);
+    AppendMenuW(m,MF_STRING,IDM_PROPERTIES,W(S_PROPERTIES).c_str());
+    AppendMenuW(m,MF_STRING,IDM_FILE_DEFAULTPROPS,W(S_FILE_DEFAULTPROPS).c_str());
+    AppendMenuA(m,MF_SEPARATOR,0,nullptr);
+    // 最近的会话：动态列出最近连接的站点（复用收藏夹基础设施做占位）
+    { HMENU rm=CreatePopupMenu();
+      AppendMenuW(rm,MF_STRING|MF_GRAYED,0,W(S_FILE_RECENT_NONE).c_str());
+      AppendMenuW(m,MF_POPUP,(UINT_PTR)rm,W(S_FILE_RECENT).c_str()); }
     AppendMenuA(m,MF_SEPARATOR,0,nullptr);
     AppendMenuW(m,MF_STRING,IDM_EXIT,W(S_EXIT).c_str());
     AppendMenuW(mb,MF_POPUP,(UINT_PTR)m,W(S_FILE).c_str());
-    // Edit
+
+    // ===== 编辑(E) — Xftp: 复制/粘贴 | 全选 | 搜索 Ctrl+F（无剪切、无打开本地）
     m=CreatePopupMenu();
-    AppendMenuW(m,MF_STRING,IDM_CUT,W(S_CUT).c_str());
     AppendMenuW(m,MF_STRING,IDM_COPY,W(S_COPY).c_str());
     AppendMenuW(m,MF_STRING,IDM_PASTE,W(S_PASTE).c_str());
+    AppendMenuA(m,MF_SEPARATOR,0,nullptr);
     AppendMenuW(m,MF_STRING,IDM_SELECTALL,W(S_SELECTALL).c_str());
     AppendMenuA(m,MF_SEPARATOR,0,nullptr);
-    AppendMenuW(m,MF_STRING,IDM_OPENLOCAL,W(S_OPENLOCAL).c_str());
+    AppendMenuW(m,MF_STRING,IDM_EDIT_FIND,W(S_EDIT_FIND).c_str());
     AppendMenuW(mb,MF_POPUP,(UINT_PTR)m,W(S_EDIT).c_str());
-    // View — every item has a handler (I-02): refresh, hidden filter, panel
-    // toggles and synchronized browsing show a check mark when active.
+
+    // ===== 查看(V) — 工具栏子菜单 | 状态栏 | 切换队列/文件夹树/会话管理器/日志 |
+    //       主题 | 大图标/图标/列表/详细信息 | 图标排列方式 | 刷新
     m=CreatePopupMenu();
-    AppendMenuW(m,MF_STRING,IDM_REFRESH,W(S_REFRESH).c_str());
-    AppendMenuW(m,MF_STRING,IDM_PARENT,W(S_PARENTUPDIR).c_str());
+    { HMENU tb=CreatePopupMenu();
+      AppendMenuW(tb,MF_STRING|MF_CHECKED,IDM_VIEW_MENUBAR,W(S_VIEW_MENUBAR).c_str());
+      AppendMenuW(tb,MF_STRING|MF_CHECKED,IDM_VIEW_STDBAR,W(S_VIEW_STDBAR).c_str());
+      AppendMenuW(tb,MF_STRING|MF_CHECKED,IDM_VIEW_QCBAR,W(S_VIEW_QCBAR).c_str());
+      AppendMenuW(tb,MF_STRING,IDM_VIEW_LINKBAR,W(S_VIEW_LINKBAR).c_str());
+      AppendMenuA(tb,MF_SEPARATOR,0,nullptr);
+      AppendMenuW(tb,MF_STRING,IDM_VIEW_LOCKBAR,W(S_VIEW_LOCKBAR).c_str());
+      AppendMenuW(m,MF_POPUP,(UINT_PTR)tb,W(S_VIEW_TOOLBAR).c_str()); }
+    AppendMenuW(m,MF_STRING|MF_CHECKED,IDM_VIEW_STATUSBAR,W(S_VIEW_STATUSBAR).c_str());
     AppendMenuA(m,MF_SEPARATOR,0,nullptr);
-    AppendMenuW(m,MF_STRING|(g_showHidden?MF_CHECKED:0),IDM_SHOWHIDDEN,W(S_SHOWHIDDEN).c_str());
-    AppendMenuW(m,MF_STRING|(g_navSync?MF_CHECKED:0),IDM_NAVSYNC,W(S_NAVSYNC).c_str());
-    AppendMenuW(m,MF_STRING|(g_showSess?MF_CHECKED:0),IDM_SESSIONS_TOGGLE,W(S_PANEL_SESS).c_str());
     AppendMenuW(m,MF_STRING|(g_showBottom?MF_CHECKED:0),IDM_XFER_TOGGLE,W(S_PANEL_XFER).c_str());
+    AppendMenuW(m,MF_STRING,IDM_NAVSYNC,W(S_NAVSYNC).c_str());   // 文件夹树（暂挂同步浏览）
+    AppendMenuW(m,MF_STRING|(g_showSess?MF_CHECKED:0),IDM_SESSIONS_TOGGLE,W(S_PANEL_SESS).c_str());
+    AppendMenuW(m,MF_STRING,IDM_XFER_TOGGLE,W(S_PANEL_XFER).c_str());   // 切换日志窗口占位
     AppendMenuA(m,MF_SEPARATOR,0,nullptr);
-    // F-03: 缩略图预览大小（关闭/32px/48px）。当前值打勾。
-    { HMENU tm=CreatePopupMenu();
-      AppendMenuW(tm,MF_STRING|(g_thumbSize==0?MF_CHECKED:0),IDM_THUMB_OFF,W(S_THUMB_OFF).c_str());
-      AppendMenuW(tm,MF_STRING|(g_thumbSize==1?MF_CHECKED:0),IDM_THUMB_32,W(S_THUMB_32).c_str());
-      AppendMenuW(tm,MF_STRING|(g_thumbSize==2?MF_CHECKED:0),IDM_THUMB_48,W(S_THUMB_48).c_str());
-      AppendMenuW(m,MF_POPUP,(UINT_PTR)tm,W(S_THUMB).c_str()); }
-    AppendMenuW(m,MF_STRING,IDM_QUICKSEARCH,W(S_QUICKSEARCH).c_str());
+    { HMENU th=CreatePopupMenu();
+      AppendMenuW(th,MF_STRING,IDM_VIEW_THEME,W(S_VIEW_THEME_CURRENT).c_str());
+      AppendMenuW(m,MF_POPUP,(UINT_PTR)th,W(S_VIEW_THEME).c_str()); }
+    AppendMenuA(m,MF_SEPARATOR,0,nullptr);
+    AppendMenuW(m,MF_STRING|(g_thumbSize==2?MF_CHECKED:0),IDM_VIEW_BIGICON,W(S_VIEW_BIGICON).c_str());
+    AppendMenuW(m,MF_STRING|(g_thumbSize==1?MF_CHECKED:0),IDM_VIEW_ICON,W(S_VIEW_ICON).c_str());
+    AppendMenuW(m,MF_STRING,IDM_VIEW_LIST,W(S_VIEW_LIST).c_str());
+    AppendMenuW(m,MF_STRING|(g_thumbSize==0?MF_CHECKED:0),IDM_VIEW_DETAILS,W(S_VIEW_DETAILS).c_str());
+    AppendMenuA(m,MF_SEPARATOR,0,nullptr);
+    { HMENU ia=CreatePopupMenu();
+      AppendMenuW(ia,MF_STRING,IDM_ARRANGE_NAME,W(S_ARRANGE_NAME).c_str());
+      AppendMenuW(ia,MF_STRING,IDM_ARRANGE_TYPE,W(S_ARRANGE_TYPE).c_str());
+      AppendMenuW(ia,MF_STRING,IDM_ARRANGE_SIZE,W(S_ARRANGE_SIZE).c_str());
+      AppendMenuW(ia,MF_STRING,IDM_ARRANGE_DATE,W(S_ARRANGE_DATE).c_str());
+      AppendMenuW(m,MF_POPUP,(UINT_PTR)ia,W(S_VIEW_ICONARRANGE).c_str()); }
+    AppendMenuA(m,MF_SEPARATOR,0,nullptr);
+    AppendMenuW(m,MF_STRING,IDM_REFRESH,W(S_REFRESH).c_str());
     AppendMenuW(mb,MF_POPUP,(UINT_PTR)m,W(S_VIEW).c_str());
-    // Command
+
+    // ===== 命令(C) — 向右/向左传输 | 迁移类型 | 新建(文件夹/文件) | 重命名/删除/更改权限 |
+    //       FTP Command | 同步文件夹浏览
     m=CreatePopupMenu();
-    AppendMenuW(m,MF_STRING,IDM_UPLOAD,W(S_UPLOADM).c_str());
-    AppendMenuW(m,MF_STRING,IDM_DOWNLOAD,W(S_DOWNLOADM).c_str());
+    AppendMenuW(m,MF_STRING,IDM_UPLOAD,W(S_CMD_RIGHT).c_str());
+    AppendMenuW(m,MF_STRING,IDM_DOWNLOAD,W(S_CMD_LEFT).c_str());
     AppendMenuA(m,MF_SEPARATOR,0,nullptr);
-    AppendMenuW(m,MF_STRING,IDM_EDIT,W(S_DIRECTEDIT).c_str());
+    { HMENU xm=CreatePopupMenu();
+      AppendMenuW(xm,MF_STRING,IDM_CMD_ASCII,W(S_CMD_ASCII).c_str());
+      AppendMenuW(xm,MF_STRING,IDM_CMD_BINARY,W(S_CMD_BINARY).c_str());
+      AppendMenuW(xm,MF_STRING|MF_CHECKED,IDM_CMD_AUTO,W(S_CMD_AUTO).c_str());
+      AppendMenuW(m,MF_POPUP,(UINT_PTR)xm,W(S_CMD_XFERMODE).c_str()); }
     AppendMenuA(m,MF_SEPARATOR,0,nullptr);
-    AppendMenuW(m,MF_STRING,IDM_MKDIR,W(S_NEWFOLDER).c_str());
-    AppendMenuW(m,MF_STRING,IDM_DELETE,W(S_DELETEM).c_str());
+    { HMENU nm=CreatePopupMenu();
+      AppendMenuW(nm,MF_STRING,IDM_MKDIR,W(S_NEWFOLDER).c_str());
+      AppendMenuW(nm,MF_STRING,IDM_CMD_NEWFILE,W(S_CMD_NEWFILE).c_str());
+      AppendMenuW(m,MF_POPUP,(UINT_PTR)nm,W(S_CMD_NEW).c_str()); }
     AppendMenuW(m,MF_STRING,IDM_RENAME,W(S_RENAMEM).c_str());
+    AppendMenuW(m,MF_STRING,IDM_DELETE,W(S_DELETEM).c_str());
+    AppendMenuW(m,MF_STRING,IDM_CHMOD,W(S_CHMOD).c_str());
     AppendMenuA(m,MF_SEPARATOR,0,nullptr);
-    AppendMenuW(m,MF_STRING,IDM_PROPERTIES,W(S_PROPERTIES).c_str());
+    AppendMenuW(m,MF_STRING,IDM_CMD_FTPCMD,W(S_CMD_FTPCMD).c_str());
+    AppendMenuW(m,MF_STRING|(g_navSync?MF_CHECKED:0),IDM_NAVSYNC,W(S_NAVSYNC).c_str());
     AppendMenuW(mb,MF_POPUP,(UINT_PTR)m,W(S_COMMAND).c_str());
-    // Tools
+
+    // ===== 工具(T) — 密钥管理者/用户密钥/密钥向导/外部终端/认证配置 | 设置主密码 |
+    //       传输预订 | 同步文件夹 | 用户数据文件夹/界面语言 | 选项
     m=CreatePopupMenu();
-    AppendMenuW(m,MF_STRING,IDM_OPTIONS,W(S_OPTIONS).c_str());
-    AppendMenuW(m,MF_STRING,IDM_PREFERENCES,W(S_PREFERENCES).c_str());
-    AppendMenuW(m,MF_STRING,IDM_TRANSFER,W(S_TRANSFERSET).c_str());
+    AppendMenuW(m,MF_STRING,IDM_HOSTKEY,W(S_TOOL_HOSTKEY).c_str());
+    AppendMenuW(m,MF_STRING,IDM_TOOL_USERKEY,W(S_TOOL_USERKEY).c_str());
+    AppendMenuW(m,MF_STRING,IDM_KEYWIZ,W(S_TOOL_KEYWIZ).c_str());
+    AppendMenuW(m,MF_STRING,IDM_TOOL_XAGENT,W(S_TOOL_XAGENT).c_str());
+    AppendMenuW(m,MF_STRING,IDM_AUTHMGR,W(S_TOOL_AUTHPROFILE).c_str());
     AppendMenuA(m,MF_SEPARATOR,0,nullptr);
-    AppendMenuW(m,MF_STRING,IDM_SOCKS,W(S_SOCKS).c_str());
-    AppendMenuW(m,MF_STRING,IDM_SFTP,W(S_SFTPSET).c_str());
-    AppendMenuW(m,MF_STRING,IDM_EXEC,W(S_EXEC).c_str());
-    AppendMenuW(m,MF_STRING,IDM_KEYWIZ,W(S_KEYWIZ).c_str());
-    AppendMenuW(m,MF_STRING,IDM_AUTHMGR,W(S_AUTHMGR).c_str());   // S-03
-    AppendMenuW(m,MF_STRING,IDM_HOSTKEY,W(S_HOSTKEY).c_str());   // S-06
-    AppendMenuW(m,MF_STRING,IDM_FILTER,W(S_FILTER).c_str());
-    AppendMenuW(m,MF_STRING,IDM_MASTER,W(S_MASTER).c_str());   // macdonald-13
-    AppendMenuW(m,MF_STRING,IDM_SYNC,W(S_SYNC).c_str());       // macdonald-06
-    AppendMenuW(m,MF_STRING,IDM_XSHELL_IMPORT,W(S_XSHELL_IMPORT).c_str());   // F-08
-    AppendMenuW(m,MF_STRING,IDM_SHELL_INSTALL,W(S_SHELL_INSTALL).c_str());   // F-08
-    AppendMenuW(m,MF_STRING,IDM_SHELL_UNINSTALL,W(S_SHELL_UNINSTALL).c_str()); // F-08
+    AppendMenuW(m,MF_STRING,IDM_MASTER,W(S_TOOL_MASTERPASS).c_str());
     AppendMenuA(m,MF_SEPARATOR,0,nullptr);
-    // Language submenu (switch at runtime)
-    HMENU lm=CreatePopupMenu();
-    AppendMenuW(lm,MF_STRING,IDM_LANG_ZH,W(S_LANG_ZH_NAME).c_str());
-    AppendMenuW(lm,MF_STRING,IDM_LANG_EN,W(S_LANG_EN_NAME).c_str());
-    AppendMenuW(m,MF_POPUP,(UINT_PTR)lm,W(S_LANGUAGE).c_str());
+    AppendMenuW(m,MF_STRING,IDM_TOOL_SCHEDULE,W(S_TOOL_SCHEDULE).c_str());
+    AppendMenuA(m,MF_SEPARATOR,0,nullptr);
+    AppendMenuW(m,MF_STRING,IDM_SYNC,W(S_TOOL_SYNC).c_str());
+    AppendMenuA(m,MF_SEPARATOR,0,nullptr);
+    AppendMenuW(m,MF_STRING,IDM_TOOL_USERDATA,W(S_TOOL_USERDATA).c_str());
+    { HMENU lm=CreatePopupMenu();
+      AppendMenuW(lm,MF_STRING,IDM_LANG_ZH,W(S_LANG_ZH_NAME).c_str());
+      AppendMenuW(lm,MF_STRING,IDM_LANG_EN,W(S_LANG_EN_NAME).c_str());
+      AppendMenuW(m,MF_POPUP,(UINT_PTR)lm,W(S_TOOL_LANGUAGE).c_str()); }
+    AppendMenuA(m,MF_SEPARATOR,0,nullptr);
+    AppendMenuW(m,MF_STRING,IDM_OPTIONS,W(S_TOOL_OPTIONS).c_str());
     AppendMenuW(mb,MF_POPUP,(UINT_PTR)m,W(S_TOOLS).c_str());
-    // Window — session list + cascade for multi-window sessions.
+
+    // ===== 窗口(W) — 新建文件传输/新建终端/新建垂直选项卡组 | 全部关闭
     m=CreatePopupMenu();
-    AppendMenuW(m,MF_STRING,IDM_SESSIONS_TOGGLE,W(S_PANEL_SESS).c_str());
-    AppendMenuW(m,MF_STRING,IDM_CASCADE,W(S_SESSIONS).c_str());
+    AppendMenuW(m,MF_STRING,IDM_WIN_NEWXFER,W(S_WIN_NEWXFER).c_str());
+    AppendMenuW(m,MF_STRING,IDM_WIN_NEWTERM,W(S_WIN_NEWTERM).c_str());
+    AppendMenuW(m,MF_STRING,IDM_WIN_NEWTABGROUP,W(S_WIN_NEWTABGROUP).c_str());
+    AppendMenuA(m,MF_SEPARATOR,0,nullptr);
+    AppendMenuW(m,MF_STRING,IDM_WIN_CLOSEALL,W(S_WIN_CLOSEALL).c_str());
     AppendMenuW(mb,MF_POPUP,(UINT_PTR)m,W(S_WINDOW).c_str());
-    // Help
+
+    // ===== 帮助(H) — 帮助/帮助PDF/网页/技术支持/反馈 | 检查更新 | 注册许可证 | 关于
     m=CreatePopupMenu();
+    AppendMenuW(m,MF_STRING,IDM_HELP_CONTENTS,W(S_HELP_CONTENTS).c_str());
+    AppendMenuW(m,MF_STRING,IDM_HELP_PDF,W(S_HELP_PDF).c_str());
+    AppendMenuW(m,MF_STRING,IDM_HELP_WEB,W(S_HELP_WEB).c_str());
+    AppendMenuW(m,MF_STRING,IDM_HELP_SUPPORT,W(S_HELP_SUPPORT).c_str());
+    AppendMenuW(m,MF_STRING,IDM_HELP_FEEDBACK,W(S_HELP_FEEDBACK).c_str());
+    AppendMenuA(m,MF_SEPARATOR,0,nullptr);
+    AppendMenuW(m,MF_STRING,IDM_HELP_UPDATE,W(S_HELP_UPDATE).c_str());
+    AppendMenuA(m,MF_SEPARATOR,0,nullptr);
+    AppendMenuW(m,MF_STRING,IDM_HELP_LICENSE,W(S_HELP_LICENSE).c_str());
     AppendMenuW(m,MF_STRING,IDM_ABOUT,W(S_ABOUT).c_str());
     AppendMenuW(mb,MF_POPUP,(UINT_PTR)m,W(S_HELP).c_str());
 
@@ -804,9 +1104,10 @@ static void RefreshAllHeaders(HWND hwnd){
         {g_remList,0,S_COL_NAME,200},{g_remList,1,S_COL_SIZE,90},{g_remList,2,S_COL_TYPE,62},
         {g_remList,3,S_COL_MODIFIED,188},{g_remList,4,S_COL_ATTRS,90},{g_remList,5,S_COL_OWNER,120},
         // L-04 队列 8 列：名称/状态/进度/大小/本地/远程/速度/预计剩余
-        {g_queue,0,S_Q_FILE,220},{g_queue,1,S_Q_STATUS,86},{g_queue,2,S_Q_PROGRESS,120},
-        {g_queue,3,S_Q_SIZE,86},{g_queue,4,S_Q_LOCALPATH,180},{g_queue,5,S_Q_REMOTEPATH,190},
-        {g_queue,6,S_Q_SPEED,86},{g_queue,7,S_Q_ETAREMAIN,86},
+        {g_queue,0,S_Q_FILE,160},{g_queue,1,S_Q_STATUS,70},{g_queue,2,S_Q_PROGRESS,90},
+        {g_queue,3,S_Q_SIZE,70},{g_queue,4,S_Q_LOCALPATH,140},{g_queue,5,S_Q_DIR,40},
+        {g_queue,6,S_Q_REMOTEPATH,140},{g_queue,7,S_Q_SPEED,70},{g_queue,8,S_Q_ETAREMAIN,90},
+        {g_queue,9,S_Q_ELAPSED,86},
         // 会话属性表：属性名 / 值
         {g_sessPropCtl,0,S_PROP_TITLE,60},{g_sessPropCtl,1,S_PROP_TITLE,130},
     };

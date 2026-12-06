@@ -12,8 +12,9 @@ struct TbSlot {
     const char* tipEn;   // tooltip text, English
     HICON ico = nullptr;
     RECT  rc = {0, 0, 0, 0};
+    bool  drop = false;   // Xftp: 带下拉箭头（新建/连接/传输类型/列表样式）
 };
-static const int TB_BTN_W = 26, TB_BTN_H = 22, TB_GAP = 1, TB_SEP_W = 7;
+static const int TB_BTN_W = 24, TB_BTN_H = 20, TB_GAP = 1, TB_SEP_W = 7;
 static std::vector<TbSlot> g_tbSlots;
 static int  g_tbHoverIdx = -1, g_tbDownIdx = -1;
 static HWND g_tbTip = nullptr;
@@ -27,39 +28,40 @@ static bool tbIsToggleOn(int cmd) {
 }
 
 static void tbBuildSlots() {
-    struct Def { int cmd, icon; const char* zh; const char* en; };
     // Groups mirror Xftp: session | connect | transfer | file ops | clipboard |
-    // tools | settings. Separators are -1 entries.
+    // tools | settings. Separators are -1 entries. drop=true 画下拉箭头（Xftp）。
+    struct Def { int cmd, icon; const char* zh; const char* en; bool drop; };
     static const Def defs[] = {
-        { IDM_NEWSESSION, 5101, "新建会话", "New session" },
-        { -1, 0, nullptr, nullptr },
-        { IDC_CONNECT,    5102, "连接", "Connect" },
-        { IDC_DISCONNECT, 5103, "断开连接", "Disconnect" },
-        { -1, 0, nullptr, nullptr },
-        { IDC_UPLOAD,     5104, "上传", "Upload" },
-        { IDC_DOWNLOAD,   5105, "下载", "Download" },
-        { -1, 0, nullptr, nullptr },
-        { IDM_REFRESH,    5106, "刷新", "Refresh" },
-        { IDM_PARENT,     5119, "上级目录", "Parent directory" },
-        { IDM_MKDIR,      5107, "新建文件夹", "New folder" },
-        { IDM_RENAME,     5108, "重命名", "Rename" },
-        { IDM_DELETE,     5109, "删除", "Delete" },
-        { -1, 0, nullptr, nullptr },
-        { IDM_COPY,       5110, "复制", "Copy" },
-        { IDM_PASTE,      5111, "粘贴", "Paste" },
-        { -1, 0, nullptr, nullptr },
-        { IDM_EDIT,       5113, "直接编辑", "Direct edit" },
-        { IDM_CHMOD,      5112, "改变权限", "Change permissions" },
-        { IDM_SYNC,       5114, "文件夹同步", "Folder synchronize" },
-        { IDM_COMPARE,    5122, "目录比较", "Compare directories" },
-        { IDM_FILTER,     5115, "文件过滤", "File filter" },
-        { -1, 0, nullptr, nullptr },
-        { IDM_SETTINGS,   5117, "选项", "Options" },
+        { IDM_NEWSESSION, 5101, "新建会话", "New session", true },
+        { -1, 0, nullptr, nullptr, false },
+        { IDC_CONNECT,    5102, "连接", "Connect", true },
+        { IDC_DISCONNECT, 5103, "断开连接", "Disconnect", false },
+        { -1, 0, nullptr, nullptr, false },
+        { IDC_UPLOAD,     5104, "上传", "Upload", false },
+        { IDC_DOWNLOAD,   5105, "下载", "Download", false },
+        { -1, 0, nullptr, nullptr, false },
+        { IDM_REFRESH,    5106, "刷新", "Refresh", false },
+        { IDM_PARENT,     5119, "上级目录", "Parent directory", false },
+        { IDM_MKDIR,      5107, "新建文件夹", "New folder", false },
+        { IDM_RENAME,     5108, "重命名", "Rename", false },
+        { IDM_DELETE,     5109, "删除", "Delete", false },
+        { -1, 0, nullptr, nullptr, false },
+        { IDM_COPY,       5110, "复制", "Copy", false },
+        { IDM_PASTE,      5111, "粘贴", "Paste", false },
+        { -1, 0, nullptr, nullptr, false },
+        { IDM_EDIT,       5113, "直接编辑", "Direct edit", false },
+        { IDM_CHMOD,      5112, "改变权限", "Change permissions", false },
+        { IDM_SYNC,       5114, "文件夹同步", "Folder synchronize", true },
+        { IDM_COMPARE,    5122, "目录比较", "Compare directories", false },
+        { IDM_FILTER,     5115, "文件过滤", "File filter", true },
+        { -1, 0, nullptr, nullptr, false },
+        { IDM_SETTINGS,   5117, "选项", "Options", true },
     };
     g_tbSlots.clear();
     for (auto& d : defs) {
         TbSlot s{};
         s.cmd = d.cmd; s.iconId = d.icon; s.tipZh = d.zh; s.tipEn = d.en;
+        s.drop = d.drop;
         if (d.icon) {
             s.ico = (HICON)LoadImageW(GetModuleHandleW(nullptr),
                 MAKEINTRESOURCEW(d.icon), IMAGE_ICON, DPI(16), DPI(16), LR_DEFAULTCOLOR);
@@ -161,9 +163,25 @@ static void tbPaint(HWND h) {
             SelectObject(dc, op); DeleteObject(pen);
         }
         if (s.ico) {
-            int cx = (s.rc.left + s.rc.right) / 2, cy = (s.rc.top + s.rc.bottom) / 2;
-            int ics = DPI(16), icx = cx - ics / 2, icy = cy - ics / 2;
+            bool hasDrop = s.drop;
+            int ics = DPI(16);
+            // 有下拉箭头时图标略左移，给右侧 6x4 三角留位。
+            int cx = s.rc.left + (hasDrop ? DPI(9) : (s.rc.right - s.rc.left) / 2);
+            int cy = (s.rc.top + s.rc.bottom) / 2;
+            int icx = cx - ics / 2, icy = cy - ics / 2;
             DrawIconEx(dc, icx, icy, s.ico, ics, ics, 0, nullptr, DI_NORMAL);
+            if (hasDrop) {
+                // Xftp 6x4px 灰色下拉三角，位于槽位右侧。
+                int ax = s.rc.right - DPI(9), ay = cy - DPI(2);
+                POINT tri[3] = { {ax, ay}, {ax + DPI(6), ay}, {ax + DPI(3), ay + DPI(4)} };
+                HBRUSH tb = CreateSolidBrush(RGB(96, 102, 112));
+                HGDIOBJ ob = SelectObject(dc, tb);
+                HGDIOBJ op = SelectObject(dc, GetStockObject(NULL_PEN));
+                SetPolyFillMode(dc, WINDING);
+                Polygon(dc, tri, 3);
+                SelectObject(dc, op);
+                SelectObject(dc, ob); DeleteObject(tb);
+            }
         } else {
             // Fallback: a small glyph so a missing icon never leaves a blank slot.
             SetBkMode(dc, TRANSPARENT);

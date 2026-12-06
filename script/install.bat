@@ -22,6 +22,7 @@ rem ---- paths ----
 set "APP_NAME=CraftFtp"
 set "INSTALL_DIR=%ProgramFiles%\CraftFtp"
 set "BIN_NAME=craftFtp.exe"
+set "ASKPASS_NAME=askpass.exe"
 
 echo ============================================================
 echo   CraftFtp Setup
@@ -48,6 +49,15 @@ if errorlevel 1 (
 )
 
 echo [setup] Installed to: %INSTALL_DIR%\%BIN_NAME%
+
+rem ---- copy askpass helper (T-09/T-03: SFTP password auth needs it next to the exe) ----
+copy /y "%~dp0%ASKPASS_NAME%" "%INSTALL_DIR%\%ASKPASS_NAME%" >nul 2>&1
+if errorlevel 1 (
+    echo [setup] Failed to copy askpass helper!
+    pause
+    exit /b 1
+)
+echo [setup] Installed to: %INSTALL_DIR%\%ASKPASS_NAME%
 
 rem ---- start menu shortcuts ----
 set "START_MENU=%ProgramData%\Microsoft\Windows\Start Menu\Programs\CraftFtp"

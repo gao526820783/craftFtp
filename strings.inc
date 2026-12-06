@@ -33,6 +33,7 @@ enum {
     DK_PROP_NAME, DK_PROP_HOST, DK_PROP_USER,
     DK_PROP_PROTO, DK_PROP_PORT, DK_PROP_FOLDER, DK_PROP_NONE,
     DK_PROP_TYPE, DK_PROP_SIZE, DK_PROP_MODIFIED,
+    DK_PROP_LINK, DK_PROP_SUB, DK_PROP_DESC,
     // T-08 overwrite / conflict resolution
     DK_CFL_TITLE, DK_CFL_EXISTS, DK_CFL_PROMPT, DK_CFL_OVERWRITE,
     DK_CFL_SKIP, DK_CFL_RENAME, DK_CFL_APPLYALL,
@@ -136,6 +137,7 @@ static const char* DK_ZH[DK_COUNT] = {
     /*PROP_PROTO*/"协议", /*PROP_PORT*/"端口", /*PROP_FOLDER*/"文件夹",
     /*PROP_NONE*/"(未选择会话)",
     /*PROP_TYPE*/"类型", /*PROP_SIZE*/"大小", /*PROP_MODIFIED*/"修改时间",
+    /*PROP_LINK*/"链接", /*PROP_SUB*/"子项目", /*PROP_DESC*/"说明",
     /*CFL_TITLE*/"文件冲突 - craftFtp", /*CFL_EXISTS*/"目标文件已存在：",
     /*CFL_PROMPT*/"请选择操作：", /*CFL_OVERWRITE*/"覆盖",
     /*CFL_SKIP*/"跳过", /*CFL_RENAME*/"重命名", /*CFL_APPLYALL*/"后续冲突使用相同操作",
@@ -253,6 +255,7 @@ static const char* DK_EN[DK_COUNT] = {
     "Protocol", "Port", "Folder",
     "(no session selected)",
     "Type", "Size", "Modified",
+    "Links", "Sub-items", "Description",
     "File Conflict - craftFtp", "The destination file already exists:",
     "Choose an action:", "Overwrite",
     "Skip", "Rename", "Apply to remaining conflicts",

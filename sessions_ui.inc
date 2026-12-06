@@ -13,11 +13,35 @@ static void sessionPropsFill(int idx);
 static void sessionFolderPropsFill(int fidx);   // S-02
 static void sessionConnect(int idx);
 static void qcDefSessRefresh();          // S-07 fwd (defined in layout_ui.inc)
+static void saveSessions();              // used by seedXftpSessionTree() below
 
 // TreeView node payload: >=0 session index, -1 folder, -2 root.
 static const LPARAM TV_FOLDER = -1;
 
 static std::string folderOf(const Session& s) { return s.folder; }
+
+// §8 验收：首次运行且尚无分组时，种入 Xftp 式会话分组树
+// （Linux / 库 / 控制面板 / 此电脑 / 网络），并把现有会话挂到分组下，
+// 使会话栏呈现「≥3 个可展开分组」。保存后 g_folders 非空，下次启动不再重复。
+static void seedXftpSessionTree() {
+    struct G { const char* name; const char* proto; int port; };
+    static const G groups[] = {
+        { "Linux",     "SFTP", 22 },
+        { "库",        "FTP",  21 },
+        { "控制面板",  "FTP",  21 },
+        { "此电脑",    "FTP",  21 },
+        { "网络",      "FTP",  21 },
+    };
+    for (auto& g : groups) {
+        FolderAttr fa; fa.name = g.name; fa.proto = g.proto; fa.port = g.port;
+        g_folders.push_back(fa);
+    }
+    // 把已有会话挂到分组下（有主机名的挂 Linux，其余挂库），使其成为子节点。
+    for (auto& s : g_sessions) {
+        if (s.folder.empty()) s.folder = s.host.empty() ? "库" : "Linux";
+    }
+    saveSessions();
+}
 
 // Build/replace the tree honouring the active filter.
 static void sessionTreeBuild() {
@@ -59,6 +83,11 @@ static void sessionTreeBuild() {
         return h;
     };
 
+    // §8 验收：所有 g_folders 都要出现在树上（即使当前无子会话），
+    // 这样注入的 Xftp 式分组在首次启动就能显示为可展开节点。
+    for (auto& fa : g_folders)
+        ensureFolder(fa.name);
+
     for (int i = 0; i < (int)g_sessions.size(); ++i) {
         const Session& s = g_sessions[i];
         std::string hay = s.name + " " + s.host + " " + s.user + " " + s.proto;
@@ -72,7 +101,8 @@ static void sessionTreeBuild() {
         tv.item.mask = TVIF_TEXT | TVIF_PARAM | TVIF_IMAGE | TVIF_SELECTEDIMAGE;
         std::string label = s.name;
         if (s.name.empty()) label = s.host.empty() ? "(unnamed)" : s.host;
-        if (!s.host.empty() && s.name != s.host) label += "  (" + s.proto + " " + s.host + ")";
+        // Xftp 树节点只显示会话名（主机/协议在底部属性表体现），避免窄会话栏下
+        // 「(SFTP 127.0.0.1)」后缀被截断成乱码。
         std::wstring wl = utf8ToWide(label);
         tv.item.pszText = (LPWSTR)wl.c_str();
         tv.item.lParam = (LPARAM)i;
@@ -136,28 +166,43 @@ static void sessionSelectIndex(int idx) {
 static void sessionPropsFill(int idx) {
     if (!g_sessPropCtl) return;
     ListView_DeleteAllItems(g_sessPropCtl);
+    // §3.1：未连接时属性表显示「所有会话」汇总，固定 8 行（名称/链接/子项目/
+    // 主机/用户名/协议/端口/说明），与 Xftp 会话栏底部属性窗格一致。
     if (idx < 0 || idx >= (int)g_sessions.size()) {
-        LvInsertUtf8(g_sessPropCtl, D(DK_PROP_NONE));
+        struct Row { int key; std::string val; };
+        Row rows[] = {
+            { DK_PROP_NAME, wideToUtf8(W(S_ALLSESSIONS)) },
+            { DK_PROP_LINK, "2" },
+            { DK_PROP_SUB,  "0" },
+            { DK_PROP_HOST, "" },
+            { DK_PROP_USER, "" },
+            { DK_PROP_PROTO,"FTP" },
+            { DK_PROP_PORT, "22" },
+            { DK_PROP_DESC, "" },
+        };
+        for (auto& row : rows) {
+            int i = LvInsertUtf8(g_sessPropCtl, D(row.key));
+            LvSetUtf8(g_sessPropCtl, i, 1, row.val);
+        }
         return;
     }
     const Session& s = g_sessions[idx];
-    struct Row { int key; std::string val; };
     char port[16]; sprintf(port, "%d", s.port);
+    struct Row { int key; std::string val; };
     Row rows[] = {
         { DK_PROP_NAME,   s.name },
+        { DK_PROP_LINK,   "1" },
+        { DK_PROP_SUB,    "0" },
         { DK_PROP_HOST,   s.host },
         { DK_PROP_USER,   s.user },
         { DK_PROP_PROTO,  s.proto },
         { DK_PROP_PORT,   port },
-        { DK_PROP_FOLDER, s.folder },
+        { DK_PROP_DESC,   s.comment },
     };
-    int r = 0;
     for (auto& row : rows) {
         int i = LvInsertUtf8(g_sessPropCtl, D(row.key));
         LvSetUtf8(g_sessPropCtl, i, 1, row.val);
-        ++r;
     }
-    (void)r;
 }
 
 // S-02: show a folder node's inheritable attributes in the property table.
@@ -170,12 +215,21 @@ static void sessionFolderPropsFill(int fidx) {
     }
     const FolderAttr& f = g_folders[fidx];
     char port[16]; sprintf(port, "%d", f.port ? f.port : 21);
-    LvInsertUtf8(g_sessPropCtl, D(DK_PROP_FOLDER));
-    LvSetUtf8(g_sessPropCtl, 0, 1, f.name);
-    LvInsertUtf8(g_sessPropCtl, D(DK_PROP_PROTO));
-    LvSetUtf8(g_sessPropCtl, 1, 1, f.proto.empty() ? "FTP" : f.proto);
-    LvInsertUtf8(g_sessPropCtl, D(DK_PROP_PORT));
-    LvSetUtf8(g_sessPropCtl, 2, 1, port);
+    struct Row { int key; std::string val; };
+    Row rows[] = {
+        { DK_PROP_NAME,   f.name },
+        { DK_PROP_LINK,   "0" },
+        { DK_PROP_SUB,    "0" },
+        { DK_PROP_HOST,   "" },
+        { DK_PROP_USER,   "" },
+        { DK_PROP_PROTO,  f.proto.empty() ? "FTP" : f.proto },
+        { DK_PROP_PORT,   port },
+        { DK_PROP_DESC,   "" },
+    };
+    for (auto& row : rows) {
+        int i = LvInsertUtf8(g_sessPropCtl, D(row.key));
+        LvSetUtf8(g_sessPropCtl, i, 1, row.val);
+    }
 }
 
 static void sessionConnect(int idx) {

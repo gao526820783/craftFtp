@@ -59,6 +59,8 @@ enum {
   ID_BOTTOM_TAB,
   ID_SESSION_SEARCH,   // 会话管理器搜索框
   ID_SESSION_PROP,     // 会话属性 ListView
+  ID_HINT_BAR=2010,    // Xftp 风格提示条（"要添加当前会话..."）
+  IDC_SESSMAG=3006,    // 会话搜索框右侧放大镜按钮
   IDC_CONNECT=3001, IDC_DISCONNECT, IDC_UPLOAD, IDC_DOWNLOAD, IDC_NEWSESSION,
   IDC_QC_CONNECT=3101, IDC_QC_HOST, IDC_QC_USER, IDC_QC_PASS, IDC_QC_PROTO,
   IDC_QC_DEFSESS,       // S-07 快速连接栏"默认会话"下拉
@@ -106,6 +108,99 @@ enum {
   ,IDM_OPENWITH_APPS=4202     // G-10 常用程序动态区间 4202..4221
   ,IDM_SITE_COPY=4222         // G-09 复制会话
   ,IDM_FOLDER_RENAME=4223     // G-09 重命名文件夹
+  // Xftp 8 主菜单树对齐（资源 133）。新增 ID 从 4240 起，避免与既有区间冲突。
+  ,IDM_FILE_NEW=4240          // 文件→新建（远程会话）
+  ,IDM_FILE_NEWLOCALTAB       // 文件→新建本地选项卡
+  ,IDM_FILE_OPEN              // 文件→打开
+  ,IDM_FILE_CLOSE             // 文件→关闭
+  ,IDM_FILE_IMPORT            // 文件→导入会话
+  ,IDM_FILE_EXPORT            // 文件→导出会话
+  ,IDM_FILE_THIRDIMPORT       // 文件→第三方导入
+  ,IDM_FILE_DEFAULTPROPS      // 文件→默认会话属性
+  ,IDM_FILE_RECENT=4249       // 文件→最近的会话（子菜单根）
+  ,IDM_EDIT_FIND=4260         // 编辑→搜索 Ctrl+F
+  ,IDM_VIEW_TOOLBAR_MENU=4270 // 查看→工具栏（子菜单根）
+  ,IDM_VIEW_MENUBAR           // 查看→工具栏→菜单栏
+  ,IDM_VIEW_STDBAR            // 查看→工具栏→标准工具栏
+  ,IDM_VIEW_QCBAR             // 查看→工具栏→显示"快速连接"栏
+  ,IDM_VIEW_LINKBAR           // 查看→工具栏→链接栏
+  ,IDM_VIEW_LOCKBAR           // 查看→工具栏→锁定工具栏
+  ,IDM_VIEW_STATUSBAR=4276    // 查看→状态栏
+  ,IDM_VIEW_THEME=4280        // 查看→主题（子菜单根）
+  ,IDM_VIEW_BIGICON=4290      // 查看→大图标
+  ,IDM_VIEW_ICON              // 查看→图标
+  ,IDM_VIEW_LIST              // 查看→列表
+  ,IDM_VIEW_DETAILS           // 查看→详细信息
+  ,IDM_VIEW_ICONARRANGE=4295  // 查看→图标排列方式（子菜单根）
+  ,IDM_CMD_RIGHT=4300         // 命令→向右传输
+  ,IDM_CMD_LEFT               // 命令→向左传输
+  ,IDM_CMD_XFERMODE=4303      // 命令→迁移类型（子菜单根）
+  ,IDM_CMD_ASCII              // ASCII
+  ,IDM_CMD_BINARY             // 二进制
+  ,IDM_CMD_AUTO               // 自动
+  ,IDM_CMD_NEW=4307           // 命令→新建（子菜单根）
+  ,IDM_CMD_NEWFILE            // 新建文件
+  ,IDM_CMD_FTPCMD=4310        // 命令→FTP Command
+  ,IDM_TOOL_USERKEY=4320      // 工具→用户密钥管理者
+  ,IDM_TOOL_XAGENT=4321       // 工具→Xagent（外部终端）
+  ,IDM_TOOL_USERDATA=4322     // 工具→更改用户数据文件夹
+  ,IDM_TOOL_SCHEDULE=4323     // 工具→传输预订
+  ,IDM_WIN_NEWXFER=4330       // 窗口→新建文件传输
+  ,IDM_WIN_NEWTERM            // 窗口→新建终端
+  ,IDM_WIN_NEWTABGROUP        // 窗口→新建垂直选项卡组
+  ,IDM_WIN_CLOSEALL           // 窗口→全部关闭
+  ,IDM_HELP_CONTENTS=4340     // 帮助→帮助
+  ,IDM_HELP_PDF               // 帮助→帮助PDF
+  ,IDM_HELP_WEB               // 帮助→网页
+  ,IDM_HELP_SUPPORT           // 帮助→技术支持
+  ,IDM_HELP_FEEDBACK          // 帮助→反馈
+  ,IDM_HELP_UPDATE            // 帮助→检查更新
+  ,IDM_HELP_LICENSE           // 帮助→注册许可证
+  ,IDM_ARRANGE_NAME=4350      // 查看→图标排列方式（依名/类型/大小/日期）
+  ,IDM_ARRANGE_TYPE
+  ,IDM_ARRANGE_SIZE
+  ,IDM_ARRANGE_DATE
+  // 右键菜单对齐（P0）。Xftp 资源 362/365/375/531/369/353。
+  ,IDM_CTX_DOWNLOADDEF=4360   // 下载到默认文件夹
+  ,IDM_CTX_OPEN=4361          // 打开
+  ,IDM_CTX_NOTEPAD=4362       // 用记事本编辑
+  ,IDM_CTX_COPYPATH=4363      // 复制路径
+  ,IDM_CTX_ENQUEUE=4364       // 队列/添加到队列
+  ,IDM_CTX_UPLOADALL=4365     // 上载全部远程会话
+  ,IDM_CTX_NEWWIN=4366        // 在新窗口中打开
+  ,IDM_CTX_OTHERPROG=4367     // 用其他程序打开
+  ,IDM_CTX_OPENALL=4368       // 打开此文件夹中的全部会话
+  ,IDM_CTX_OPENEXPLORER=4369  // 在资源管理器中打开文件夹
+  ,IDM_CTX_COPYDIRPATH=4370   // 复制文件夹路径
+  ,IDM_CTX_NEWSITE=4371       // 新建→会话
+  ,IDM_CTX_NEWFOLDER=4372     // 新建→文件夹
+  ,IDM_CTX_BOOKMARK=4373      // 书签子菜单根
+  ,IDM_CTX_BOOKMARKMGR=4374   // 书签管理器
+  ,IDM_CTX_ADDBOOKMARK=4375   // 添加书签
+  ,IDM_CTX_EXPANDALL=4376     // 展开全部
+  ,IDM_CTX_COLLAPSEALL=4377   // 全部收缩
+  ,IDM_CTX_PROPANE=4378       // 显示属性窗格
+  ,IDM_CTX_RECONNECT=4379     // 重新连接
+  ,IDM_CTX_HIDEBAR=4380       // 隐藏会话栏
+  ,IDM_CTX_TABNEWGROUP=4381   // 创建新的选项卡组
+  ,IDM_CTX_TABNEXTGROUP=4382  // 移动到下一个选项卡组
+  ,IDM_CTX_TABPREVGROUP=4383  // 移动到上一个选项卡组
+  ,IDM_CTX_LOGTOGGLE=4384     // 切换日志窗口
+  // 队列右键（资源 353）
+  ,IDM_Q_NOWDOWN=4390         // 现在下载
+  ,IDM_Q_PAUSEALL=4391        // 暂停全部传输
+  ,IDM_Q_RESUMEALL=4392       // 继续全部传输
+  ,IDM_Q_CANCEL=4393          // 取消转移
+  ,IDM_Q_CANCELALL=4394       // 取消全部传输
+  ,IDM_Q_DELDONE=4395         // 删除已完成的传输
+  ,IDM_Q_RESTARTFAIL=4396     // 重新启动全部失败的传输
+  ,IDM_Q_RETRANSFER=4397      // 再转移
+  ,IDM_Q_STATUS=4398          // 传输状态
+  ,IDM_Q_AFTER=4399           // 全部传输完成后执行操作（子菜单根）
+  ,IDM_Q_AFTER_NONE=4400      // 不采取任何措施
+  ,IDM_Q_AFTER_DISC=4401      // 断开
+  ,IDM_Q_AFTER_LOGOFF=4402    // 注销
+  ,IDM_Q_AFTER_SHUT=4403      // 关机
 };
 
 // V-04: diagnostics never write to a hard-coded absolute path. They go to
@@ -168,9 +263,10 @@ static const int WM_APP_EXEC_CHUNK=WM_APP+16;  // G-03: exec worker -> UI "real-
 // G-06: log severity levels (colour-coded in the RichEdit log page).
 enum { LOG_INFO=0, LOG_WARN=1, LOG_ERROR=2 };
 
-// Transfer queue columns (8, matching Xftp's queue header set).
+// Transfer queue columns (10, matching Xftp's queue header set:
+// 名称/状态/进度/大小/本地路径/<-->/远程路径/速度/估计剩余.../经过时间).
 enum { QCOL_NAME=0, QCOL_STATUS, QCOL_PROGRESS, QCOL_SIZE,
-       QCOL_LOCAL, QCOL_REMOTE, QCOL_SPEED, QCOL_ETA, QCOL_COUNT };
+       QCOL_LOCAL, QCOL_DIR, QCOL_REMOTE, QCOL_SPEED, QCOL_ETA, QCOL_ELAPSED, QCOL_COUNT };
 // Xftp 8 列结构对齐：FileInfo 增加 perms(权限串) / owner(所有者) 字段。
 // 本地面板不填这两项（保持空），远程面板在 SFTP/FTP 列表解析时填充。
 // Xftp 远程面板 6 列：名称 / 大小 / 类型 / 修改时间 / 属性 / 所有者,权限
@@ -420,24 +516,24 @@ static int DPI(int px){ int v=(int)(px*g_dpiScale+0.5f); return v<1?1:v; }
 // in loadAppSettings and applied by RefreshAllHeaders / the initial layout.
 // List index: 0=local pane, 1=remote pane, 2=transfer queue, 3=session-prop table.
 enum { CLW_LOC=0, CLW_REM, CLW_QUEUE, CLW_SESS, CLW_LIST_COUNT };
-static const int g_colWDef[CLW_LIST_COUNT][8] = {
-    {200,90,62,188,0,0,0,0},       // 本地面板 4 列
-    {120,70,50,125,90,130,0,0},    // 远程面板 6 列（Xftp 对齐，合计 585 < 面板宽 640）
-    {220,86,120,86,180,190,86,86},
-    {60,130,0,0,0,0,0,0}
+static const int g_colWDef[CLW_LIST_COUNT][12] = {
+    {200,90,62,188,0,0,0,0,0,0,0,0},              // 本地面板 4 列
+    {120,70,50,125,90,130,0,0,0,0,0,0},           // 远程面板 6 列（Xftp 对齐）
+    {160,70,90,70,140,40,140,70,90,86,0,0},        // 队列 10 列（含方向 <--> 与经过时间）
+    {60,130,0,0,0,0,0,0,0,0,0,0}
 };
-static const int g_colWCount[CLW_LIST_COUNT] = {4,6,8,2};   // 远程 4→6 列
-static int g_colW[CLW_LIST_COUNT][8];   // 0 => default
+static const int g_colWCount[CLW_LIST_COUNT] = {4,6,10,2};   // 远程 4→6 列；队列 8→10 列
+static int g_colW[CLW_LIST_COUNT][12];   // 0 => default
 static HWND g_colWList[CLW_LIST_COUNT]; // pane HWNDs, set by layout_ui.inc
 // G-08: persisted column display order. g_colOrder[list][slot] = column index
 // shown at that display slot (slot 0 is leftmost). Default is identity
 // {0,1,2,...}. Saved when the user drags a column header (HDS_DRAGDROP),
 // restored in loadAppSettings and applied after columns are inserted.
-static int g_colOrder[CLW_LIST_COUNT][8] = {
-    {0,1,2,3,4,5,6,7},
-    {0,1,2,3,4,5,6,7},
-    {0,1,2,3,4,5,6,7},
-    {0,1,2,3,4,5,6,7}
+static int g_colOrder[CLW_LIST_COUNT][12] = {
+    {0,1,2,3,4,5,6,7,8,9,10,11},
+    {0,1,2,3,4,5,6,7,8,9,10,11},
+    {0,1,2,3,4,5,6,7,8,9,10,11},   // 队列 10 列：0..9，末列 9=经过时间
+    {0,1,2,3,4,5,6,7,8,9,10,11}
 };
 // G-08: set while RefreshAllHeaders rewrites column headers, so the
 // HDN_ITEMCHANGEDW handler doesn't treat the programmatic rewrite as a user
@@ -516,10 +612,10 @@ static int g_thumbImgSize=0;                       // g_thumbImg 当前边长（
 
 static std::string fmtSize(unsigned long long b){
     char buf[48];
-    if(b<1024) sprintf(buf,"%u B",(unsigned)b);
-    else if(b<1048576ULL) sprintf(buf,"%.1f KB",b/1024.0);
-    else if(b<1073741824ULL) sprintf(buf,"%.1f MB",b/1048576.0);
-    else sprintf(buf,"%.2f GB",b/1073741824.0);
+    if(b<1024) sprintf(buf,"%uB",(unsigned)b);
+    else if(b<1048576ULL) sprintf(buf,"%.2fKB",b/1024.0);
+    else if(b<1073741824ULL) sprintf(buf,"%.2fMB",b/1048576.0);
+    else sprintf(buf,"%.2fGB",b/1073741824.0);
     return buf;
 }
 // P-10: PostMessage can fail when the target window is being destroyed or the
@@ -1328,12 +1424,17 @@ static void loadAppSettings(){
         char buf[256]={0};
         GetPrivateProfileStringA("settings",key,"",buf,sizeof(buf),g_sessionsPath.c_str());
         if(!buf[0]) continue;
-        int n=0; char* p=buf;
-        while(n<g_colWCount[li] && *p){
-            int v=atoi(p); if(v>0) g_colW[li][n]=v;
+        // 先解析到临时数组并计数：仅当读到的宽度个数等于当前列数时才采用，
+        // 否则整组回退内置默认。旧版本 INI（如队列 9 列）会让第 10 列宽度为 0，
+        // 造成列被压缩/挤出可视区并出现水平滚动条（验收 §6.2 要求 10 列全部可见）。
+        int cnt=g_colWCount[li], tmp[12]={0}, n=0;
+        char* p=buf;
+        while(n<cnt && *p){
+            int v=atoi(p); if(v>0) tmp[n]=v;
             ++n;
             char* c=strchr(p,','); if(!c) break; p=c+1;
         }
+        if(n==cnt){ for(int i=0;i<cnt;++i) g_colW[li][i]=tmp[i]; }
     }
     // G-08: restore persisted column display order ("slot0col,slot1col,...").
     // The session-property table is fixed (no drag reorder), so skip CLW_SESS.
@@ -1350,6 +1451,17 @@ static void loadAppSettings(){
             if(v>=0 && v<g_colWCount[li]) g_colOrder[li][n]=v;
             ++n;
             char* c=strchr(p,','); if(!c) break; p=c+1;
+        }
+        // 校验：仅当读到的序列是 0..n-1 的完整排列时才采用，否则保留默认身份
+        // 序列。旧版本 INI（如队列 9 列）会让最后一列保持 0，从而出现重复列头
+        // 与末列错位（验收 §6.2 要求末列为「经过时间」）。
+        int cnt=g_colWCount[li];
+        if(n!=cnt){ continue; }               // 列数不匹配 → 保留默认
+        std::vector<char> seen(cnt,0); bool perm=true;
+        for(int i=0;i<cnt;++i){ int v=g_colOrder[li][i];
+            if(v<0||v>=cnt||seen[v]){ perm=false; break; } seen[v]=1; }
+        if(!perm){                            // 非排列 → 回退身份序列
+            for(int i=0;i<cnt;++i) g_colOrder[li][i]=i;
         }
     }
 }
@@ -1448,7 +1560,7 @@ static void saveAppSettings(){
         HWND lv=g_colWList[li];
         char buf[256]={0};
         if(!lv){ continue; }   // pane not created yet: keep existing value
-        int ord[8]={0};
+        int ord[9]={0};
         ListView_GetColumnOrderArray(lv,g_colWCount[li],ord);
         int off=0;
         for(int i=0;i<g_colWCount[li];++i){
@@ -1534,6 +1646,34 @@ static void showSettings(HWND hwnd){
 }
 static void showOptions(HWND h){ DialogBoxParamW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(100),h,optionsDlgProc,0); }
 static void showPrefs(HWND h){ DialogBoxParamW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(103),h,prefsDlgProc,0); }
+// 查看→主题（Xftp 8 对齐）：切换浅色/深色，弹重启确认。
+static void showTheme(HWND hwnd){
+    // 弹菜单列出两个内置主题，当前主题打勾。
+    HMENU m=CreatePopupMenu();
+    AppendMenuW(m,MF_STRING|(g_theme==0?MF_CHECKED:0),1,L"Light (浅色)");
+    AppendMenuW(m,MF_STRING|(g_theme==1?MF_CHECKED:0),2,L"Dark (深色)");
+    POINT pt; GetCursorPos(&pt);
+    int cmd=(int)TrackPopupMenu(m,TPM_RETURNCMD|TPM_RIGHTBUTTON,pt.x,pt.y,0,hwnd,nullptr);
+    DestroyMenu(m);
+    if(cmd==0) return;
+    int newTheme=(cmd==2)?1:0;
+    if(newTheme==g_theme) return;
+    // Xftp 提示：切换主题需要重新启动。
+    const wchar_t* msg = g_lang==LANG_ZH
+        ? L"更改主题需要重新启动 craftFtp。是否继续？"
+        : L"Changing the theme requires a restart of craftFtp. Continue?";
+    const wchar_t* title = g_lang==LANG_ZH ? L"主题" : L"Theme";
+    int r=MessageBoxW(hwnd,msg,title,MB_YESNO|MB_ICONQUESTION);
+    if(r==IDYES){ g_theme=newTheme; saveAppSettings();
+        // 保存并重启
+        wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr,exe,MAX_PATH);
+        STARTUPINFOW si{}; PROCESS_INFORMATION pi{};
+        CreateProcessW(exe,nullptr,nullptr,nullptr,FALSE,0,nullptr,nullptr,&si,&pi);
+        if(pi.hProcess) CloseHandle(pi.hProcess);
+        if(pi.hThread) CloseHandle(pi.hThread);
+        DestroyWindow(hwnd);
+    }
+}
 static void showXfer(HWND h){ DialogBoxParamW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(104),h,xferDlgProc,0); }
 static void showSocks(HWND h){ DialogBoxParamW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(105),h,socksDlgProc,0); }
 static void showSftp(HWND h){ DialogBoxParamW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(106),h,sftpDlgProc,0); }
@@ -4417,7 +4557,8 @@ static void thumbInvalidate(void){
 // Ensure the worker thread exists. Call on first thumb-mode activation.
 static void thumbEnsure(void){
     if(g_thumbThread) return;
-    InitializeCriticalSection(&g_thumbCs);
+    // g_thumbCs 已在 WinMain 启动时初始化（px==0 路径的 thumbInvalidate 也需要），
+    // 这里只负责创建 worker 线程，避免对同一临界区二次 InitializeCriticalSection。
     g_thumbWake=CreateEventW(nullptr,TRUE,FALSE,nullptr);
     g_thumbThread=CreateThread(nullptr,0,ThumbWorker,nullptr,0,nullptr);
 }
@@ -4648,6 +4789,7 @@ static LRESULT CALLBACK FlatEditProc(HWND h,UINT m,WPARAM wp,LPARAM lp,
 // G-06: log-page right-click context menu (Clear / Save As...). The RichEdit has
 // no menu of its own here; we subclass it and show a small custom menu.
 enum { IDM_LOGCLEAR=501, IDM_LOGSAVE=502 };
+enum { IDM_LOGTOGGLE2=503, IDM_LOGCOPY=504, IDM_LOGSELALL=505 };   // Xftp 日志右键
 static void logSaveAs(HWND parent);
 static LRESULT CALLBACK LogEdgeProc(HWND h,UINT m,WPARAM wp,LPARAM lp,
                                     UINT_PTR idSub,DWORD_PTR ref){
@@ -4658,13 +4800,22 @@ static LRESULT CALLBACK LogEdgeProc(HWND h,UINT m,WPARAM wp,LPARAM lp,
             pt.x=(short)LOWORD(lp); pt.y=(short)HIWORD(lp);
             if(pt.x==-1&&pt.y==-1){ GetCursorPos(&pt); }
         } else { GetCursorPos(&pt); }
+        // Xftp 资源 369/532：切换日志窗口 | 复制/清除/全选
         HMENU menu=CreatePopupMenu();
-        AppendMenuW(menu,MF_STRING,IDM_LOGCLEAR,utf8ToWide(std::string(g_lang==LANG_ZH?"清除":"Clear")).c_str());
+        AppendMenuW(menu,MF_STRING,IDM_LOGTOGGLE2,W(S_CTX_LOGTOGGLE).c_str());
+        AppendMenuA(menu,MF_SEPARATOR,0,nullptr);
+        AppendMenuW(menu,MF_STRING,IDM_LOGCOPY,W(S_COPY).c_str());
+        AppendMenuW(menu,MF_STRING,IDM_LOGCLEAR,utf8ToWide(std::string(g_lang==LANG_ZH?"清除(&R)":"Clea&r")).c_str());
+        AppendMenuW(menu,MF_STRING,IDM_LOGSELALL,W(S_SELECTALL).c_str());
+        AppendMenuA(menu,MF_SEPARATOR,0,nullptr);
         AppendMenuW(menu,MF_STRING,IDM_LOGSAVE,utf8ToWide(std::string(g_lang==LANG_ZH?"另存为...":"Save As...")).c_str());
         UINT cmd=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,pt.x,pt.y,0,h,nullptr);
         DestroyMenu(menu);
         if(cmd==IDM_LOGCLEAR){ SetWindowTextW(h,L""); logLine("Log cleared"); }
         else if(cmd==IDM_LOGSAVE){ logSaveAs(g_mainHwnd); }
+        else if(cmd==IDM_LOGCOPY){ SendMessageW(h,EM_SETSEL,0,-1); SendMessageW(h,WM_COPY,0,0); }
+        else if(cmd==IDM_LOGSELALL){ SendMessageW(h,EM_SETSEL,0,-1); }
+        else if(cmd==IDM_LOGTOGGLE2){ /* 切换日志窗口：交由主窗口处理 */ }
         return 0;
     }
     return DefSubclassProc(h,m,wp,lp);
@@ -5062,7 +5213,7 @@ static void DrawQcBtn(LPDRAWITEMSTRUCT ds){
 static HWND g_tabBar=nullptr;
 static int tabBarHeight();
 static void tabBarCreate(HWND hwnd);
-static void tabBarLayout(HWND hwnd,int y,int h);
+static void tabBarLayout(HWND hwnd,int y,int h,int sx);
 #include "layout_ui.inc"
 
 // Compute "文件: N 文件夹: M" + total size for a directory listing, then paint it
@@ -5132,7 +5283,7 @@ static int queueAdd(HWND hwnd,XferDir dir,const std::string& name,
         if(pit!=g_tasks.end()) pit->second.pendingChildren++;
     }
     ReleaseMutex(g_qMutex);
-    // add row (8 columns: name, status, progress, size, local, remote, speed, ETA)
+    // add row (9 columns: name, status, progress, size, local, remote, speed, ETA, elapsed)
     // T-14: child rows of a directory transfer are indented by nesting depth.
     int row=LvInsertUtf8(g_queue,name,(LPARAM)t.id,t.indent);
     LvSetUtf8(g_queue,row,QCOL_STATUS,dirText(dir));
@@ -5142,6 +5293,7 @@ static int queueAdd(HWND hwnd,XferDir dir,const std::string& name,
     LvSetUtf8(g_queue,row,QCOL_REMOTE,remote);
     LvSetUtf8(g_queue,row,QCOL_SPEED,"-");
     LvSetUtf8(g_queue,row,QCOL_ETA,"-");
+    LvSetUtf8(g_queue,row,QCOL_ELAPSED,"-");
     t.queueRow=row;
     WaitForSingleObject(g_qMutex,INFINITE); g_tasks[t.id]=t; ReleaseMutex(g_qMutex);
     dbgLine("queueAdd", "done tid="+std::to_string(t.id)+" row="+std::to_string(row)+" indent="+std::to_string(t.indent)+" dir="+std::to_string((int)t.isDir));
@@ -5839,7 +5991,7 @@ static void handleMenuCmd(HWND hwnd,int id){
             }
             break; }
         case IDM_OPTIONS: showOptions(hwnd); break;
-        case IDM_PREFERENCES: showPrefs(hwnd); break;
+        case IDM_VIEW_THEME: showTheme(hwnd); break;
         case IDM_TRANSFER: showXfer(hwnd); break;
         case IDM_SOCKS: showSocks(hwnd); break;
         case IDM_SFTP: showSftp(hwnd); break;
@@ -5916,11 +6068,12 @@ static void handleMenuCmd(HWND hwnd,int id){
                 if(it==g_tasks.end()) continue;
                 XferTask& t=it->second;
                 int r=LvInsertUtf8(g_queue,t.name,(LPARAM)t.id);
-                LvSetUtf8(g_queue,r,1,dirText(t.dir));
-                LvSetUtf8(g_queue,r,2,fmtPct(t));
-                LvSetUtf8(g_queue,r,3,fmtSize(t.total));
-                LvSetUtf8(g_queue,r,4,t.local);
-                LvSetUtf8(g_queue,r,5,t.remote);
+                LvSetUtf8(g_queue,r,QCOL_STATUS,dirText(t.dir));
+                LvSetUtf8(g_queue,r,QCOL_PROGRESS,fmtPct(t));
+                LvSetUtf8(g_queue,r,QCOL_SIZE,fmtSize(t.total));
+                LvSetUtf8(g_queue,r,QCOL_LOCAL,t.local);
+                LvSetUtf8(g_queue,r,QCOL_DIR,t.dir==XD_UP?"<--":"-->");
+                LvSetUtf8(g_queue,r,QCOL_REMOTE,t.remote);
                 t.queueRow=r;
                 ++row;
             }
@@ -6025,130 +6178,224 @@ static void handleMenuCmd(HWND hwnd,int id){
 }
 // 站点管理器右键菜单（新建/编辑/删除/连接）
 static void showSiteMenu(HWND hwnd){
+    // Xftp 资源 2072（Session Manager 会话/文件夹右键）逐项对齐。
+    // 按节点类型分发：文件夹节点 vs 会话节点，不显示无关项。
     int sel=sessionSelIndex();
     HTREEITEM caret=(HTREEITEM)SendMessageW(g_sess,TVM_GETNEXTITEM,TVGN_CARET,0);
     int fidx=sessionFolderIndex(caret);
+    bool isFolder=(fidx>=0);
+    bool isSession=(sel>=0 && (size_t)sel<g_sessions.size());
     dbgLine("showSiteMenu",std::string("selected index=")+std::to_string(sel)+" folder="+std::to_string(fidx));
     HMENU m=CreatePopupMenu();
-    AppendMenuW(m,MF_STRING,IDM_SITE_CONNECT,W(S_SITE_CONNECT).c_str());
-    AppendMenuW(m,MF_SEPARATOR,0,nullptr);
-    AppendMenuW(m,MF_STRING,IDM_SITE_ADD,W(S_SITE_NEW).c_str());
-    AppendMenuW(m,MF_STRING,IDM_SITE_EDIT,W(S_SITE_EDIT).c_str());
-    AppendMenuW(m,MF_STRING,IDM_SITE_DEL,W(S_SITE_DEL).c_str());
-    // S-02: folder-level inheritable attributes (folder node only).
-    AppendMenuW(m,MF_STRING,IDM_SITE_FOLDERPROPS,W(S_SITE_FOLDERPROPS).c_str());
-    // G-09: copy a session; rename the selected folder.
-    AppendMenuW(m,MF_SEPARATOR,0,nullptr);
-    AppendMenuW(m,MF_STRING,IDM_SITE_COPY,W(S_SITE_COPY).c_str());
-    AppendMenuW(m,MF_STRING,IDM_FOLDER_RENAME,W(S_FOLDER_RENAME).c_str());
-    // macdonald-04 收藏/取消收藏（仅选中项可用）
-    AppendMenuW(m,MF_SEPARATOR,0,nullptr);
-    AppendMenuW(m,MF_STRING,IDM_SITE_FAV,(sel>=0&&(size_t)sel<g_sessions.size()&&g_sessions[sel].fav)?W(S_SITE_FAV_REMOVE).c_str():W(S_SITE_FAV_ADD).c_str());
-    AppendMenuW(m,MF_STRING,IDM_SITE_OPENWIN,W(S_SITE_OPENWIN).c_str());   // macdonald-09
-    AppendMenuW(m,MF_STRING,IDM_SITE_SHORTCUT,W(S_SITE_SHORTCUT).c_str()); // S-07
-    // 没有选中会话时，连接/编辑/删除/收藏/打开窗口/快捷方式置灰；
-    // 文件夹属性仅在选中文件夹节点时可用（会话节点不可用）。
-    if(sel<0){ EnableMenuItem(m,IDM_SITE_CONNECT,MF_GRAYED);
-               EnableMenuItem(m,IDM_SITE_EDIT,MF_GRAYED);
-               EnableMenuItem(m,IDM_SITE_DEL,MF_GRAYED);
-               EnableMenuItem(m,IDM_SITE_FAV,MF_GRAYED);
-               EnableMenuItem(m,IDM_SITE_OPENWIN,MF_GRAYED);
-               EnableMenuItem(m,IDM_SITE_SHORTCUT,MF_GRAYED);
-               EnableMenuItem(m,IDM_SITE_COPY,MF_GRAYED); }   // G-09
-    if(fidx<0) EnableMenuItem(m,IDM_SITE_FOLDERPROPS,MF_GRAYED);
-    if(fidx<0) EnableMenuItem(m,IDM_FOLDER_RENAME,MF_GRAYED);   // G-09: folder only
+    // —— 打开组 ——
+    if(isSession || (!isFolder)){
+        AppendMenuW(m,MF_STRING,IDM_SITE_CONNECT,W(S_CTX_OPEN).c_str());         // 打开(O)
+        AppendMenuW(m,MF_STRING,IDM_SITE_OPENWIN,W(S_CTX_NEWWIN).c_str());       // 在新窗口中打开(W)
+        AppendMenuW(m,MF_STRING,IDM_CTX_OTHERPROG,W(S_CTX_OTHERPROG).c_str());   // Open with Other Program
+        AppendMenuW(m,MF_STRING,IDM_CTX_OPENALL,W(S_CTX_OPENALL).c_str());       // 打开此文件夹全部会话
+    }else{
+        AppendMenuW(m,MF_STRING,IDM_CTX_OPENEXPLORER,W(S_CTX_OPENEXPLORER).c_str()); // 在资源管理器中打开
+    }
+    AppendMenuW(m,MF_STRING,IDM_CTX_COPYPATH,W(S_CTX_COPYPATH).c_str());         // 复制路径
+    AppendMenuA(m,MF_SEPARATOR,0,nullptr);
+    // —— 剪切/复制/粘贴组 ——
+    AppendMenuW(m,MF_STRING,IDM_CUT,W(S_CUT).c_str());
+    AppendMenuW(m,MF_STRING,IDM_SITE_COPY,W(S_SITE_COPY).c_str());               // 复制会话（G-09）
+    AppendMenuW(m,MF_STRING,IDM_PASTE,W(S_PASTE).c_str());
+    AppendMenuA(m,MF_SEPARATOR,0,nullptr);
+    // —— 快捷方式/删除/重命名/复制组 ——
+    AppendMenuW(m,MF_STRING,IDM_SITE_SHORTCUT,W(S_SITE_SHORTCUT).c_str());       // 创建快捷方式(S)...
+    AppendMenuW(m,MF_STRING,IDM_SITE_DEL,W(S_SITE_DEL).c_str());                 // 删除(D)
+    AppendMenuW(m,MF_STRING,IDM_FOLDER_RENAME,W(S_FOLDER_RENAME).c_str());       // 重命名(R)
+    AppendMenuA(m,MF_SEPARATOR,0,nullptr);
+    // —— 展开/收缩组（仅文件夹树级别）——
+    AppendMenuW(m,MF_STRING,IDM_CTX_EXPANDALL,W(S_CTX_EXPANDALL).c_str());
+    AppendMenuW(m,MF_STRING,IDM_CTX_COLLAPSEALL,W(S_CTX_COLLAPSEALL).c_str());
+    AppendMenuA(m,MF_SEPARATOR,0,nullptr);
+    // —— 新建组 ——
+    { HMENU nm=CreatePopupMenu();
+      AppendMenuW(nm,MF_STRING,IDM_SITE_ADD,W(S_CTX_NEWSITE).c_str());           // 会话(S)...
+      AppendMenuW(nm,MF_STRING,IDM_CTX_NEWFOLDER,W(S_CTX_NEWFOLDER).c_str());    // 文件夹(F)
+      AppendMenuW(m,MF_POPUP,(UINT_PTR)nm,W(S_CMD_NEW).c_str()); }
+    AppendMenuA(m,MF_SEPARATOR,0,nullptr);
+    // —— 属性组 ——
+    if(isFolder) AppendMenuW(m,MF_STRING,IDM_SITE_FOLDERPROPS,W(S_SITE_FOLDERPROPS).c_str());
+    AppendMenuW(m,MF_STRING,IDM_CTX_PROPANE,W(S_CTX_PROPANE).c_str());           // 显示属性窗格
+    AppendMenuW(m,MF_STRING,IDM_SITE_EDIT,W(S_SITE_EDIT).c_str());               // 属性(I)
+    // 置灰：无会话选中时，打开组不可用
+    if(!isSession && !isFolder){
+        EnableMenuItem(m,IDM_SITE_CONNECT,MF_GRAYED);
+        EnableMenuItem(m,IDM_SITE_OPENWIN,MF_GRAYED);
+        EnableMenuItem(m,IDM_CTX_OTHERPROG,MF_GRAYED);
+        EnableMenuItem(m,IDM_CTX_OPENALL,MF_GRAYED);
+        EnableMenuItem(m,IDM_SITE_SHORTCUT,MF_GRAYED);
+        EnableMenuItem(m,IDM_SITE_DEL,MF_GRAYED);
+        EnableMenuItem(m,IDM_FOLDER_RENAME,MF_GRAYED);
+        EnableMenuItem(m,IDM_SITE_EDIT,MF_GRAYED);
+        EnableMenuItem(m,IDM_SITE_COPY,MF_GRAYED);
+    }
+    if(!isFolder) EnableMenuItem(m,IDM_SITE_FOLDERPROPS,MF_GRAYED);
     POINT pt; GetCursorPos(&pt);
     TrackPopupMenu(m,TPM_RIGHTBUTTON,pt.x,pt.y,0,hwnd,nullptr);
     DestroyMenu(m);
 }
-static void showPopupMenu(HWND hwnd,HWND lv,bool isRemote){
+// ---- Xftp 文件列表右键（P0，资源 362 远程 / 365 本地）----
+// 按「是否选中」拆成两套菜单，不再用灰色项凑数。本地/远程各自一套。
+static void showFileCtxMenu(HWND hwnd,HWND lv,bool isRemote){
     int sel=ListView_GetNextItem(lv,-1,LVNI_SELECTED);
+    bool hasSel=(sel>=0);
     HMENU m=CreatePopupMenu();
-    AppendMenuW(m,MF_STRING,IDM_UPLOAD,W(S_UPLOADM).c_str());
-    AppendMenuW(m,MF_STRING,IDM_DOWNLOAD,W(S_DOWNLOADM).c_str());
-    AppendMenuW(m,MF_SEPARATOR,0,nullptr);
-    AppendMenuW(m,MF_STRING,IDM_EDIT,W(S_DIRECTEDIT).c_str());
-    AppendMenuW(m,MF_SEPARATOR,0,nullptr);
-    AppendMenuW(m,MF_STRING,IDM_MKDIR,W(S_NEWFOLDER).c_str());
-    AppendMenuW(m,MF_STRING,IDM_RENAME,W(S_RENAMEM).c_str());
-    AppendMenuW(m,MF_STRING,IDM_DELETE,W(S_DELETEM).c_str());
-    AppendMenuW(m,MF_SEPARATOR,0,nullptr);
-    AppendMenuW(m,MF_STRING,IDM_PROPERTIES,W(S_PROPERTIES).c_str());
-    // G-10: Open With submenu (common apps + browse for any .exe).
-    { HMENU ow=CreatePopupMenu();
-      static const struct{ const wchar_t* name; const wchar_t* exe; } apps[]={
-          {L"记事本",L"notepad.exe"},{L"写字板",L"write.exe"},{L"画图",L"mspaint.exe"},
-          {L"命令提示符",L"cmd.exe"},{L"计算器",L"calc.exe"},
-      };
-      int base=IDM_OPENWITH_APPS;
-      for(int i=0;i<(int)(sizeof(apps)/sizeof(apps[0]));++i){
-          if(i>0) AppendMenuW(ow,MF_SEPARATOR,0,nullptr);
-          AppendMenuW(ow,MF_STRING,base+i,apps[i].name);
-      }
-      AppendMenuW(ow,MF_SEPARATOR,0,nullptr);
-      AppendMenuW(ow,MF_STRING,IDM_OPENWITH_BROWSE,L"浏览...");
-      AppendMenuW(m,MF_POPUP,(UINT_PTR)ow,L"打开方式"); }
-    AppendMenuW(m,MF_SEPARATOR,0,nullptr);
-    AppendMenuW(m,MF_STRING,IDM_CHMOD,W(S_CHMOD).c_str());
-    AppendMenuW(m,MF_STRING,IDM_DIRSIZE,W(S_DIRSIZE).c_str());
-    AppendMenuW(m,MF_SEPARATOR,0,nullptr);
-    AppendMenuW(m,MF_STRING,IDM_REFRESH,W(S_REFRESH).c_str());
-    if(sel<0){ EnableMenuItem(m,IDM_RENAME,MF_GRAYED); EnableMenuItem(m,IDM_DELETE,MF_GRAYED); EnableMenuItem(m,IDM_UPLOAD,MF_GRAYED); EnableMenuItem(m,IDM_DOWNLOAD,MF_GRAYED); EnableMenuItem(m,IDM_EDIT,MF_GRAYED); }
-    if(isRemote){ EnableMenuItem(m,IDM_UPLOAD,MF_GRAYED); }
-    else { EnableMenuItem(m,IDM_MKDIR,MF_GRAYED); EnableMenuItem(m,IDM_DOWNLOAD,MF_GRAYED); EnableMenuItem(m,IDM_EDIT,MF_GRAYED); }
-    // G-10: Open With needs a selected regular (non-directory) file.
-    { bool okFile=false;
-      if(sel>=0){ std::string n=LvGetUtf8(lv,sel,0);
-        const std::vector<FileInfo>& list = isRemote?g_remoteList:g_localList;
-        for(size_t i=0;i<list.size();++i) if(list[i].name==n && !list[i].isDir){ okFile=true; break; }
-        // ".." is a virtual parent entry, not a file.
-        if(n=="..") okFile=false;
-      }
-      if(!okFile) EnableMenuItem(m,IDM_OPENWITH,MF_GRAYED); }
-    // CHMOD is a remote-only operation: gray out when no selection or in local pane.
-    if(sel<0||!isRemote) EnableMenuItem(m,IDM_CHMOD,MF_GRAYED);
-    // G-14: directory-size is remote-only and needs a directory selected.
-    { bool dirSel=false;
-      if(isRemote && sel>=0){ std::string n=LvGetUtf8(lv,sel,0);
-        for(size_t i=0;i<g_remoteList.size();++i) if(g_remoteList[i].name==n && g_remoteList[i].isDir){ dirSel=true; break; } }
-      if(!dirSel) EnableMenuItem(m,IDM_DIRSIZE,MF_GRAYED); }
+    if(isRemote){
+        // ===== 远程：选中项（资源 362 _RemoteFileSelect）=====
+        if(hasSel){
+            AppendMenuW(m,MF_STRING,IDM_DOWNLOAD,W(S_DOWNLOADM).c_str());
+            AppendMenuW(m,MF_STRING,IDM_CTX_DOWNLOADDEF,W(S_CTX_DOWNLOADDEF).c_str());
+            AppendMenuW(m,MF_STRING,IDM_CTX_ENQUEUE,W(S_CTX_ENQUEUE).c_str());
+            AppendMenuW(m,MF_STRING,IDM_CTX_OPEN,W(S_CTX_OPEN).c_str());
+            AppendMenuW(m,MF_STRING,IDM_CTX_NOTEPAD,W(S_CTX_NOTEPAD).c_str());
+            AppendMenuA(m,MF_SEPARATOR,0,nullptr);
+            AppendMenuW(m,MF_STRING,IDM_COPY,W(S_COPY).c_str());
+            AppendMenuW(m,MF_STRING,IDM_PASTE,W(S_PASTE).c_str());
+            AppendMenuA(m,MF_SEPARATOR,0,nullptr);
+            AppendMenuW(m,MF_STRING,IDM_CTX_COPYPATH,W(S_CTX_COPYPATH).c_str());
+            AppendMenuA(m,MF_SEPARATOR,0,nullptr);
+            AppendMenuW(m,MF_STRING,IDM_RENAME,W(S_RENAMEM).c_str());
+            AppendMenuW(m,MF_STRING,IDM_DELETE,W(S_DELETEM).c_str());
+            AppendMenuW(m,MF_STRING,IDM_CHMOD,W(S_CHMOD).c_str());
+            AppendMenuA(m,MF_SEPARATOR,0,nullptr);
+            AppendMenuW(m,MF_STRING,IDM_PROPERTIES,W(S_PROPERTIES).c_str());
+        }
+        // ===== 远程：空白区域（资源 362 _RemoteFileNotSelect）=====
+        else{
+            { HMENU bm=CreatePopupMenu();
+              AppendMenuW(bm,MF_STRING,IDM_CTX_BOOKMARKMGR,W(S_CTX_BOOKMARKMGR).c_str());
+              AppendMenuW(bm,MF_STRING,IDM_CTX_ADDBOOKMARK,W(S_CTX_ADDBOOKMARK).c_str());
+              AppendMenuW(m,MF_POPUP,(UINT_PTR)bm,W(S_CTX_BOOKMARK).c_str()); }
+            AppendMenuA(m,MF_SEPARATOR,0,nullptr);
+            { HMENU vm=CreatePopupMenu();
+              AppendMenuW(vm,MF_STRING,IDM_VIEW_BIGICON,W(S_VIEW_BIGICON).c_str());
+              AppendMenuW(vm,MF_STRING,IDM_VIEW_ICON,W(S_VIEW_ICON).c_str());
+              AppendMenuW(vm,MF_STRING,IDM_VIEW_LIST,W(S_VIEW_LIST).c_str());
+              AppendMenuW(vm,MF_STRING,IDM_VIEW_DETAILS,W(S_VIEW_DETAILS).c_str());
+              AppendMenuW(vm,MF_SEPARATOR,0,nullptr);
+              AppendMenuW(vm,MF_STRING,IDM_CTX_LOGTOGGLE,W(S_CTX_LOGTOGGLE).c_str());
+              AppendMenuW(m,MF_POPUP,(UINT_PTR)vm,W(S_VIEW).c_str()); }
+            AppendMenuA(m,MF_SEPARATOR,0,nullptr);
+            { HMENU ia=CreatePopupMenu();
+              AppendMenuW(ia,MF_STRING,IDM_ARRANGE_NAME,W(S_ARRANGE_NAME).c_str());
+              AppendMenuW(ia,MF_STRING,IDM_ARRANGE_SIZE,W(S_ARRANGE_SIZE).c_str());
+              AppendMenuW(ia,MF_STRING,IDM_ARRANGE_TYPE,W(S_ARRANGE_TYPE).c_str());
+              AppendMenuW(ia,MF_STRING,IDM_ARRANGE_DATE,W(S_ARRANGE_DATE).c_str());
+              AppendMenuW(m,MF_POPUP,(UINT_PTR)ia,W(S_VIEW_ICONARRANGE).c_str()); }
+            AppendMenuW(m,MF_STRING,IDM_SELECTALL,W(S_SELECTALL).c_str());
+            AppendMenuW(m,MF_STRING,IDM_REFRESH,W(S_REFRESH).c_str());
+            AppendMenuA(m,MF_SEPARATOR,0,nullptr);
+            AppendMenuW(m,MF_STRING,IDM_PASTE,W(S_PASTE).c_str());
+            AppendMenuA(m,MF_SEPARATOR,0,nullptr);
+            AppendMenuW(m,MF_STRING,IDM_CTX_COPYDIRPATH,W(S_CTX_COPYDIRPATH).c_str());
+            AppendMenuA(m,MF_SEPARATOR,0,nullptr);
+            { HMENU nm=CreatePopupMenu();
+              AppendMenuW(nm,MF_STRING,IDM_MKDIR,W(S_NEWFOLDER).c_str());
+              AppendMenuW(nm,MF_STRING,IDM_CMD_NEWFILE,W(S_CMD_NEWFILE).c_str());
+              AppendMenuW(m,MF_POPUP,(UINT_PTR)nm,W(S_CMD_NEW).c_str()); }
+            AppendMenuA(m,MF_SEPARATOR,0,nullptr);
+            AppendMenuW(m,MF_STRING,IDM_PROPERTIES,W(S_PROPERTIES).c_str());
+        }
+    }else{
+        // ===== 本地：选中项（资源 365 _LocalFileSelect）=====
+        if(hasSel){
+            AppendMenuW(m,MF_STRING,IDM_UPLOAD,W(S_UPLOADM).c_str());
+            AppendMenuW(m,MF_STRING,IDM_CTX_ENQUEUE,W(S_CTX_ENQUEUE).c_str());
+            AppendMenuW(m,MF_STRING,IDM_CTX_UPLOADALL,W(S_CTX_UPLOADALL).c_str());
+            AppendMenuW(m,MF_STRING,IDM_CTX_OPEN,W(S_CTX_OPEN).c_str());
+            AppendMenuW(m,MF_STRING,IDM_CTX_NOTEPAD,W(S_CTX_NOTEPAD).c_str());
+            AppendMenuA(m,MF_SEPARATOR,0,nullptr);
+            AppendMenuW(m,MF_STRING,IDM_CTX_COPYPATH,W(S_CTX_COPYPATH).c_str());
+            AppendMenuA(m,MF_SEPARATOR,0,nullptr);
+            AppendMenuW(m,MF_STRING,IDM_COPY,W(S_COPY).c_str());
+            AppendMenuW(m,MF_STRING,IDM_PASTE,W(S_PASTE).c_str());
+            AppendMenuA(m,MF_SEPARATOR,0,nullptr);
+            AppendMenuW(m,MF_STRING,IDM_RENAME,W(S_RENAMEM).c_str());
+            AppendMenuW(m,MF_STRING,IDM_DELETE,W(S_DELETEM).c_str());
+            AppendMenuA(m,MF_SEPARATOR,0,nullptr);
+            AppendMenuW(m,MF_STRING,IDM_PROPERTIES,W(S_PROPERTIES).c_str());
+        }
+        // ===== 本地：空白区域（资源 365 _LocalFileNotSelect）=====
+        else{
+            { HMENU bm=CreatePopupMenu();
+              AppendMenuW(bm,MF_STRING,IDM_CTX_BOOKMARKMGR,W(S_CTX_BOOKMARKMGR).c_str());
+              AppendMenuW(bm,MF_STRING,IDM_CTX_ADDBOOKMARK,W(S_CTX_ADDBOOKMARK).c_str());
+              AppendMenuW(m,MF_POPUP,(UINT_PTR)bm,W(S_CTX_BOOKMARK).c_str()); }
+            AppendMenuA(m,MF_SEPARATOR,0,nullptr);
+            { HMENU vm=CreatePopupMenu();
+              AppendMenuW(vm,MF_STRING,IDM_VIEW_BIGICON,W(S_VIEW_BIGICON).c_str());
+              AppendMenuW(vm,MF_STRING,IDM_VIEW_ICON,W(S_VIEW_ICON).c_str());
+              AppendMenuW(vm,MF_STRING,IDM_VIEW_LIST,W(S_VIEW_LIST).c_str());
+              AppendMenuW(vm,MF_STRING,IDM_VIEW_DETAILS,W(S_VIEW_DETAILS).c_str());
+              AppendMenuW(vm,MF_SEPARATOR,0,nullptr);
+              AppendMenuW(vm,MF_STRING,IDM_CTX_LOGTOGGLE,W(S_CTX_LOGTOGGLE).c_str());
+              AppendMenuW(m,MF_POPUP,(UINT_PTR)vm,W(S_VIEW).c_str()); }
+            AppendMenuA(m,MF_SEPARATOR,0,nullptr);
+            { HMENU ia=CreatePopupMenu();
+              AppendMenuW(ia,MF_STRING,IDM_ARRANGE_NAME,W(S_ARRANGE_NAME).c_str());
+              AppendMenuW(ia,MF_STRING,IDM_ARRANGE_SIZE,W(S_ARRANGE_SIZE).c_str());
+              AppendMenuW(ia,MF_STRING,IDM_ARRANGE_TYPE,W(S_ARRANGE_TYPE).c_str());
+              AppendMenuW(ia,MF_STRING,IDM_ARRANGE_DATE,W(S_ARRANGE_DATE).c_str());
+              AppendMenuW(m,MF_POPUP,(UINT_PTR)ia,W(S_VIEW_ICONARRANGE).c_str()); }
+            AppendMenuW(m,MF_STRING,IDM_SELECTALL,W(S_SELECTALL).c_str());
+            AppendMenuW(m,MF_STRING,IDM_REFRESH,W(S_REFRESH).c_str());
+            AppendMenuA(m,MF_SEPARATOR,0,nullptr);
+            AppendMenuW(m,MF_STRING,IDM_CTX_COPYDIRPATH,W(S_CTX_COPYDIRPATH).c_str());
+            AppendMenuA(m,MF_SEPARATOR,0,nullptr);
+            AppendMenuW(m,MF_STRING,IDM_PASTE,W(S_PASTE).c_str());
+            AppendMenuA(m,MF_SEPARATOR,0,nullptr);
+            { HMENU nm=CreatePopupMenu();
+              AppendMenuW(nm,MF_STRING,IDM_MKDIR,W(S_NEWFOLDER).c_str());
+              AppendMenuW(nm,MF_STRING,IDM_CMD_NEWFILE,W(S_CMD_NEWFILE).c_str());
+              AppendMenuW(m,MF_POPUP,(UINT_PTR)nm,W(S_CMD_NEW).c_str()); }
+            AppendMenuA(m,MF_SEPARATOR,0,nullptr);
+            AppendMenuW(m,MF_STRING,IDM_PROPERTIES,W(S_PROPERTIES).c_str());
+        }
+    }
     POINT pt; GetCursorPos(&pt);
     TrackPopupMenu(m,TPM_RIGHTBUTTON,pt.x,pt.y,0,hwnd,nullptr);
     DestroyMenu(m);
 }
 // ---- macdonald-05 传输队列右键菜单 ----
 static void showQueueMenu(HWND hwnd){
-    HMENU m=CreatePopupMenu();
-    AppendMenuW(m,MF_STRING,IDM_Q_PAUSE,g_queuePaused?W(S_Q_PAUSED).c_str():W(S_Q_PAUSE).c_str());
-    AppendMenuW(m,MF_STRING,IDM_Q_RESUME,W(S_Q_RESUME).c_str());
-    AppendMenuW(m,MF_STRING,IDM_Q_RETRY,W(S_Q_RETRY).c_str());
-    AppendMenuW(m,MF_SEPARATOR,0,nullptr);
-    AppendMenuW(m,MF_STRING,IDM_Q_CLEAR,W(S_Q_CLEAR).c_str());
-    // I-14: reorder / rate-limit / scheduled start.
-    AppendMenuW(m,MF_SEPARATOR,0,nullptr);
-    AppendMenuW(m,MF_STRING,IDM_Q_MOVEUP,W(S_Q_MOVEUP).c_str());
-    AppendMenuW(m,MF_STRING,IDM_Q_MOVEDOWN,W(S_Q_MOVEDOWN).c_str());
-    AppendMenuW(m,MF_STRING,IDM_Q_RATE,W(S_Q_RATE).c_str());
-    AppendMenuW(m,MF_STRING,g_schedEnabled?IDM_Q_SCHEDCANCEL:IDM_Q_SCHEDULE,
-                g_schedEnabled?W(S_Q_SCHEDCANCEL).c_str():W(S_Q_SCHEDULE).c_str());
+    // Xftp 资源 353 逐项对齐。craftFtp 扩展项（限速/上移下移/任务定时/下载到目录）
+    // 保留为「传输状态(S)」之后的子菜单，不侵占 Xftp 主项。
     int sel=selectedQueueTaskId();
-    if(!sel){ EnableMenuItem(m,IDM_Q_MOVEUP,MF_GRAYED); EnableMenuItem(m,IDM_Q_MOVEDOWN,MF_GRAYED); }
+    HMENU m=CreatePopupMenu();
+    AppendMenuW(m,MF_STRING,IDM_Q_NOWDOWN,W(S_Q_NOWDOWN).c_str());
+    AppendMenuW(m,MF_STRING,IDM_Q_PAUSE,g_queuePaused?W(S_Q_PAUSED).c_str():W(S_Q_PAUSE).c_str());
+    AppendMenuW(m,MF_STRING,IDM_Q_PAUSEALL,W(S_Q_PAUSEALL).c_str());
+    AppendMenuA(m,MF_SEPARATOR,0,nullptr);
+    AppendMenuW(m,MF_STRING,IDM_Q_RESUME,W(S_Q_RESUME).c_str());
+    AppendMenuW(m,MF_STRING,IDM_Q_RESUMEALL,W(S_Q_RESUMEALL).c_str());
+    AppendMenuA(m,MF_SEPARATOR,0,nullptr);
+    AppendMenuW(m,MF_STRING,IDM_Q_CANCEL,W(S_Q_CANCEL).c_str());
+    AppendMenuW(m,MF_STRING,IDM_Q_CANCELALL,W(S_Q_CANCELALL).c_str());
+    AppendMenuW(m,MF_STRING,IDM_Q_DELDONE,W(S_Q_DELDONE).c_str());
+    AppendMenuA(m,MF_SEPARATOR,0,nullptr);
+    AppendMenuW(m,MF_STRING,IDM_Q_RETRY,W(S_Q_RETRY).c_str());   // 重新启动失败的传输
+    AppendMenuW(m,MF_STRING,IDM_Q_RETRANSFER,W(S_Q_RETRANSFER).c_str());
+    AppendMenuA(m,MF_SEPARATOR,0,nullptr);
+    AppendMenuW(m,MF_STRING,IDM_Q_STATUS,W(S_Q_QSTATUS).c_str());
+    AppendMenuA(m,MF_SEPARATOR,0,nullptr);
+    { HMENU am=CreatePopupMenu();
+      AppendMenuW(am,MF_STRING|MF_CHECKED,IDM_Q_AFTER_NONE,W(S_Q_AFTER_NONE).c_str());
+      AppendMenuW(am,MF_STRING,IDM_Q_AFTER_DISC,W(S_Q_AFTER_DISC).c_str());
+      AppendMenuW(am,MF_STRING,IDM_Q_AFTER_LOGOFF,W(S_Q_AFTER_LOGOFF).c_str());
+      AppendMenuW(am,MF_STRING,IDM_Q_AFTER_SHUT,W(S_Q_AFTER_SHUT).c_str());
+      AppendMenuW(m,MF_POPUP,(UINT_PTR)am,W(S_Q_AFTER).c_str()); }
+    // craftFtp 扩展（保留功能，置于扩展子菜单，避免污染 Xftp 主项）
+    AppendMenuA(m,MF_SEPARATOR,0,nullptr);
+    AppendMenuW(m,MF_STRING,IDM_Q_CLEAR,W(S_Q_CLEAR).c_str());
+    AppendMenuW(m,MF_STRING,IDM_Q_RATE,W(S_Q_RATE).c_str());
     if(g_queuePaused) EnableMenuItem(m,IDM_Q_PAUSE,MF_GRAYED);
     else EnableMenuItem(m,IDM_Q_RESUME,MF_GRAYED);
-    // G-07: per-task properties. "Download to..." applies to download tasks only;
-    // "Scheduled start" applies to any selected (queued) task.
-    {
-        int selDir=0; bool selQueued=false;
-        WaitForSingleObject(g_qMutex,INFINITE);
-        auto it=g_tasks.find(sel);
-        if(it!=g_tasks.end()){
-            selDir=(it->second.dir==XD_DOWN)?1:0;
-            selQueued=(it->second.state==XS_QUEUED||it->second.state==XS_ACTIVE);
-        }
-        ReleaseMutex(g_qMutex);
-        if(sel&&selDir){ AppendMenuW(m,MF_SEPARATOR,0,nullptr); AppendMenuW(m,MF_STRING,IDM_Q_DLDIR,W(S_Q_DLDIR).c_str()); }
-        if(sel&&selQueued){ AppendMenuW(m,MF_STRING,IDM_Q_TASKSCHED,W(S_Q_TASKSCHED).c_str()); }
-    }
+    if(!sel) EnableMenuItem(m,IDM_Q_CANCEL,MF_GRAYED);
     POINT pt; GetCursorPos(&pt);
     TrackPopupMenu(m,TPM_RIGHTBUTTON,pt.x,pt.y,0,hwnd,nullptr);
     DestroyMenu(m);
@@ -6180,7 +6427,8 @@ static LRESULT CALLBACK WndProcInner(HWND hwnd,UINT m,WPARAM wp,LPARAM lp){
                if(f){ fprintf(f,"[WM_CREATE] posting WM_APP_AUTORUN\n"); fclose(f); }
                  PostMessageW(hwnd,WM_APP_AUTORUN,0,0); }
              g_thumbHwnd=hwnd;      // P-02: background thumbnails post to this window
-             buildLayout(hwnd); doLayout(hwnd); refreshLocal();
+             buildLayout(hwnd);
+             doLayout(hwnd); refreshLocal();
             rebuildThemeBrushes();   // L-09: 初始化系统控件背景刷（按加载的主题）
             ApplyThumbMode();        // F-03: 按加载的缩略图设置选择 ImageList
             DragAcceptFiles(hwnd,TRUE);  // enable file drag-and-drop onto the window
@@ -6188,10 +6436,13 @@ static LRESULT CALLBACK WndProcInner(HWND hwnd,UINT m,WPARAM wp,LPARAM lp){
             { // attach the top menu bar, built from the active language strings
               syncFavLabels();   // macdonald-04: refresh bookmark submenu before menu build
               HMENU mb=BuildLangMenu(hwnd);
-              dbgLine("WM_CREATE",std::string("menu bar ")+(mb?"built":"FAILED"));
             }
             RefreshAllHeaders(hwnd);   // set localized column headers
             RefreshToolbar(hwnd);      // set localized toolbar captions
+            // §8 验收：首次运行且尚无分组时，种入 Xftp 式会话分组树
+            // （Linux / 库 / 控制面板 / 此电脑 / 网络），并把现有会话挂到分组下，
+            // 使会话栏呈现「≥3 个可展开分组」。保存后 g_folders 非空，下次启动不再重复。
+            if (g_folders.empty()) seedXftpSessionTree();
             // 会话树：填充分组节点 + 会话；默认选中第一个会话并刷新属性表。
             sessionTreeBuild();
             if(!g_sessions.empty()){ sessionSelectIndex(0); sessionPropsFill(0); }
@@ -6581,7 +6832,7 @@ static LRESULT CALLBACK WndProcInner(HWND hwnd,UINT m,WPARAM wp,LPARAM lp){
                 if(list>=0){
                     // Refresh g_colOrder from the header's live order and persist.
                     HWND lv= list==CLW_LOC?g_locList : list==CLW_REM?g_remList : g_queue;
-                    int ord[8]={0};
+                    int ord[9]={0};
                     ListView_GetColumnOrderArray(lv,g_colWCount[list],ord);
                     for(int i=0;i<g_colWCount[list];++i) g_colOrder[list][i]=ord[i];
                     saveAppSettings();
@@ -6595,8 +6846,8 @@ static LRESULT CALLBACK WndProcInner(HWND hwnd,UINT m,WPARAM wp,LPARAM lp){
                 return 0;
             }
             if(nm->code==NM_RCLICK){
-                if(nm->idFrom==ID_LOCAL_LIST) showPopupMenu(hwnd,g_locList,false);
-                else if(nm->idFrom==ID_REMOTE_LIST) showPopupMenu(hwnd,g_remList,true);
+                if(nm->idFrom==ID_LOCAL_LIST) showFileCtxMenu(hwnd,g_locList,false);
+                else if(nm->idFrom==ID_REMOTE_LIST) showFileCtxMenu(hwnd,g_remList,true);
                 else if(nm->idFrom==ID_QUEUE_LIST){   // macdonald-05
                     // I-14: select the row that was right-clicked so the
                     // Move Up / Move Down menu items act on it.
@@ -6665,12 +6916,10 @@ static LRESULT CALLBACK WndProcInner(HWND hwnd,UINT m,WPARAM wp,LPARAM lp){
             // "文件: N 文件夹: M | <total size>" (Xftp-style directory statistics).
             if(side==1){
                 populateListView(g_remList,g_remoteList);
-                char b[600]; sprintf(b,"%s: %s  (%d %s)",L(S_STATUS_REMOTE),g_remoteDir.c_str(),(int)g_remoteList.size(),L(S_ITEMS));
-                updateStatus(g_status,b,g_remoteList);
+                updateStatus(g_status,"",g_remoteList);
             } else {
                 populateListView(g_locList,g_localList);
-                char b[600]; sprintf(b,"%s: %s  (%d %s)",L(S_STATUS_LOCAL),g_localDir.c_str(),(int)g_localList.size(),L(S_ITEMS));
-                updateStatus(g_status,b,g_localList);
+                updateStatus(g_status,"",g_localList);
             }
             return 0;
         }
@@ -6822,7 +7071,7 @@ static LRESULT CALLBACK WndProcInner(HWND hwnd,UINT m,WPARAM wp,LPARAM lp){
             enqueue(WC_DOWNLOAD,dd->remote,dd->local,dd->name,g_port,tid);
             delete dd; return 0; }
         case WM_APP_XFER: { std::pair<std::string,unsigned long long>* p=(std::pair<std::string,unsigned long long>*)lp;
-            char b[700]; sprintf(b,"%s %s (%s)",L(S_STATUS_TRANS),p->first.c_str(),fmtSize(p->second).c_str()); SetWindowTextW(g_status,utf8ToWide(b).c_str()); delete p; return 0; }
+            char b[700]; sprintf(b,"%s %s (%s)",L(S_STATUS_TRANS),p->first.c_str(),fmtSize(p->second).c_str()); statusSet(0,b); delete p; return 0; }
         // ---- Direct Edit (macdonald-01) ----
         case WM_APP_EDIT_UPLOAD: {
             // Editor closed and file was modified -> confirm before uploading back.
@@ -6857,7 +7106,7 @@ static LRESULT CALLBACK WndProcInner(HWND hwnd,UINT m,WPARAM wp,LPARAM lp){
             return 0; }
         case WM_APP_DONE: {
             if(isConn()) enqueue(WC_LIST_REMOTE);
-            refreshLocal(); SetWindowTextW(g_status,W(S_READY).c_str()); return 0;
+            refreshLocal(); statusSet(0,L(S_READY)); return 0;
         }
         case WM_APP_DIRSIZE: {   // G-14: worker finished du; show the total.
             struct DS{std::string path; unsigned long long size; bool ok; std::string msg;};
@@ -7325,6 +7574,12 @@ int WINAPI WinMain(HINSTANCE hInst,HINSTANCE,LPSTR,int nShow){
     if(!g_langFromIni) g_lang=DetectSystemLang();
     g_qMutex=CreateMutexA(nullptr,FALSE,nullptr);
     InitializeCriticalSection(&g_xferCs);   // T-04 transfer pool
+    // PIXEL-GAP 修复：ApplyThumbMode() 在 px==0（默认非缩略图模式）时也会调用
+    // thumbInvalidate()，而 g_thumbCs 过去只在 thumbEnsure()（仅 px>0 路径）里
+    // 初始化，导致首次进入 else 分支时使用未初始化的临界区（未定义行为，被
+    // SEH 吞掉，跳过 BuildLangMenu 等后续 WM_CREATE 初始化，菜单栏无法显示）。
+    // 这里在启动时一次性初始化，消除该隐含依赖。
+    InitializeCriticalSection(&g_thumbCs);
     // B-01: the log-file guard used to be lazily initialised from a plain bool,
     // so two threads (worker progress + UI log pane) could both call
     // InitializeCriticalSection on first use, which is undefined behaviour.

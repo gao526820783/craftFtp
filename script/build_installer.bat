@@ -13,6 +13,7 @@ set "ROOT=%~dp0.."
 for %%i in ("%ROOT%") do set "ROOT=%%~fi"
 
 set "SRC_EXE=%ROOT%\craftFtp.exe"
+set "SRC_ASKPASS=%ROOT%\askpass.exe"
 set "SCRIPT_DIR=%ROOT%\script"
 set "DIST_DIR=%ROOT%\dist"
 set "PAYLOAD_DIR=%TEMP%\craftftp_payload"
@@ -32,6 +33,11 @@ if not exist "%SRC_EXE%" (
     echo [build] Run build.bat first.
     exit /b 1
 )
+if not exist "%SRC_ASKPASS%" (
+    echo [build] ERROR: askpass helper not found: %SRC_ASKPASS%
+    echo [build] Run build.bat first. It builds askpass.exe for SFTP password auth.
+    exit /b 1
+)
 if not exist "%HEADER%" (
     echo [build] ERROR: sfx header not found: %HEADER%
     exit /b 1
@@ -42,6 +48,7 @@ rem ---- prepare payload ----
 if exist "%PAYLOAD_DIR%" rmdir /s /q "%PAYLOAD_DIR%"
 mkdir "%PAYLOAD_DIR%" 2>nul
 copy /y "%SRC_EXE%" "%PAYLOAD_DIR%\craftFtp.exe" >nul 2>&1
+copy /y "%SRC_ASKPASS%" "%PAYLOAD_DIR%\askpass.exe" >nul 2>&1
 copy /y "%SCRIPT_DIR%\install.bat" "%PAYLOAD_DIR%\install.bat" >nul 2>&1
 copy /y "%SCRIPT_DIR%\uninstall.bat" "%PAYLOAD_DIR%\uninstall.bat" >nul 2>&1
 

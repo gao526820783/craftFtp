@@ -44,3 +44,35 @@
 
 # Agent runtime scratch (session-local debug screenshots/scripts); not part of the project
 /.box-agent-scratch/
+
+# --- Cleanup additions: non-deliverable, never commit ---
+
+# Agent/tool runtime data
+/.box-agent/
+/.workbuddy/
+/.codegraph/
+/.screenshots/
+
+# Private keys & test certs (must never be committed)
+*.pem
+/test_sftp_key_tmp
+
+# Agent cache fragments & caches
+*.part
+/sec.pkl
+/regress_local_up.txt
+
+# Generated installer (built by script/build_installer.bat into dist/)
+/dist/CraftFtp_Setup.bat
+/dist/*.zip
+
+# App runtime config (auto-created on first run next to the exe)
+/sessions.ini
+
+# Session-local debug probes under script/
+/script/_*.bat
+
+# Test/regression scratch dirs (removed during cleanup; keep ignored)
+/regress_*/
+/ftp_remote_root/
+/investigation.cany/

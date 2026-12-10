@@ -218,6 +218,19 @@ static void applySort(HWND hwnd, HWND lv, int col) {
 static void navLocal(HWND hwnd, const std::string& target);
 static void navRemote(HWND hwnd, const std::string& target);
 
+// ---- Xftp 同款 前进/后退 历史 ----
+// 历史栈 g_locBack/g_locFwd/g_remBack/g_remFwd 与 can*() 定义在 craftFtp.cpp
+// （需在 layout_ui.inc 之前，供 AddrBtnProc 判断按钮禁用态）。
+// navLocalDirect/navRemoteDirect/goLocalBack/goLocalFwd/goRemBack/goRemFwd 在下方实现。
+static void navLocal(HWND hwnd, const std::string& target);
+static void navRemote(HWND hwnd, const std::string& target);
+static void navLocalDirect(HWND hwnd, const std::string& target);
+static void navRemoteDirect(HWND hwnd, const std::string& target);
+static void goLocalBack(HWND hwnd);
+static void goLocalFwd(HWND hwnd);
+static void goRemBack(HWND hwnd);
+static void goRemFwd(HWND hwnd);
+
 static std::string localParent(const std::string& dir) {
     if (dir.size() <= 2) return dir;
     std::string p = dir;
@@ -245,7 +258,7 @@ static void goParent(HWND hwnd) {
     }
 }
 
-static void navLocal(HWND hwnd, const std::string& target) {
+static void navLocalDirect(HWND hwnd, const std::string& target){
     DWORD a = GetFileAttributesW(utf8ToWide(target).c_str());
     if (a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_DIRECTORY)) {
         MessageBoxW(hwnd, DW(DK_DIR_NOT_FOUND).c_str(), L"craftFtp", MB_ICONWARNING);
@@ -262,8 +275,16 @@ static void navLocal(HWND hwnd, const std::string& target) {
         if (!leaf.empty()) navRemote(hwnd, remoteJoin(g_remoteDir, leaf));
     }
 }
+static void navLocal(HWND hwnd, const std::string& target){
+    // Xftp 同款：跳转前把当前目录压入后退栈，并清空前进栈
+    if (target != g_localDir) {
+        if (!g_localDir.empty()) g_locBack.push_back(g_localDir);
+        g_locFwd.clear();
+    }
+    navLocalDirect(hwnd, target);
+}
 
-static void navRemote(HWND hwnd, const std::string& target) {
+static void navRemoteDirect(HWND hwnd, const std::string& target){
     std::string dir = target;
     for (auto& c : dir) if (c == '\\') c = '/';
     if (dir.empty()) dir = "/";
@@ -281,6 +302,46 @@ static void navRemote(HWND hwnd, const std::string& target) {
         if (g_remHistN < 8) ++g_remHistN;
     }
     enqueue(WC_LIST_REMOTE);
+}
+static void navRemote(HWND hwnd, const std::string& target){
+    // Xftp 同款：跳转前把当前目录压入后退栈，并清空前进栈
+    std::string dir = target;
+    for (auto& c : dir) if (c == '\\') c = '/';
+    if (dir.empty()) dir = "/";
+    if (isConn() && dir != g_remoteDir) {
+        if (!g_remoteDir.empty()) g_remBack.push_back(g_remoteDir);
+        g_remFwd.clear();
+    }
+    navRemoteDirect(hwnd, dir);
+}
+// 后退/前进：直接跳目标，不改历史入栈逻辑
+static void goLocalBack(HWND hwnd){
+    if (g_locBack.empty()) return;
+    std::string cur=g_localDir;
+    std::string tgt=g_locBack.back(); g_locBack.pop_back();
+    if(!cur.empty()) g_locFwd.push_back(cur);
+    navLocalDirect(hwnd, tgt);
+}
+static void goLocalFwd(HWND hwnd){
+    if (g_locFwd.empty()) return;
+    std::string cur=g_localDir;
+    std::string tgt=g_locFwd.back(); g_locFwd.pop_back();
+    if(!cur.empty()) g_locBack.push_back(cur);
+    navLocalDirect(hwnd, tgt);
+}
+static void goRemBack(HWND hwnd){
+    if (g_remBack.empty()||!isConn()) return;
+    std::string cur=g_remoteDir;
+    std::string tgt=g_remBack.back(); g_remBack.pop_back();
+    if(!cur.empty()) g_remFwd.push_back(cur);
+    navRemoteDirect(hwnd, tgt);
+}
+static void goRemFwd(HWND hwnd){
+    if (g_remFwd.empty()||!isConn()) return;
+    std::string cur=g_remoteDir;
+    std::string tgt=g_remFwd.back(); g_remFwd.pop_back();
+    if(!cur.empty()) g_remBack.push_back(cur);
+    navRemoteDirect(hwnd, tgt);
 }
 
 // ---- I-11 quick search: filter the current remote listing by name ----
@@ -308,10 +369,8 @@ static void refreshQueuePane(){
         LvSetUtf8(g_queue,r,QCOL_PROGRESS,fmtPct(t));
         LvSetUtf8(g_queue,r,QCOL_SIZE,t.total?fmtSize(t.total):"?");
         LvSetUtf8(g_queue,r,QCOL_LOCAL,t.local);
+        LvSetUtf8(g_queue,r,QCOL_DIR,t.dir==XD_UP?"<--":"-->");
         LvSetUtf8(g_queue,r,QCOL_REMOTE,t.remote);
-        char sp[64]; sprintf(sp,"%.0f KB/s",t.kbps);
-        LvSetUtf8(g_queue,r,QCOL_SPEED,t.kbps>0?sp:"-");
-        LvSetUtf8(g_queue,r,QCOL_ETA,"-");
         t.queueRow=r;
     }
     ReleaseMutex(g_qMutex);
@@ -375,6 +434,191 @@ static int selectedQueueTaskId(){
     LVITEM lvi{}; lvi.mask=LVIF_PARAM; lvi.iItem=i;
     if(!ListView_GetItem(g_queue,&lvi)) return 0;
     return (int)lvi.lParam;
+}
+
+// ---- 路径栏下拉（Xftp 1:1）----
+// 本地：下拉显示 Windows 资源管理器快捷位置（桌面/下载/文档/图片/视频/音乐/用户/此电脑）。
+// 远程：下拉显示上级目录（..）+ 当前目录的子目录（来自已缓存列表，无需网络）。
+// 菜单命令基址 9100（避免与远程历史 9000 冲突）。
+static const int kLocDropBase=9100, kLocDropN=8;
+static const int kRemDropBase=9200, kRemDropMax=512;
+static std::string g_remDropTargets[kRemDropMax];   // 远程下拉项 -> 绝对路径
+// 已列目录缓存：路径 -> 该目录下的条目。用于远程下拉取「同级」目录（父目录内容），
+// 避免下拉时同步走网络。由 WM_APP_LISTING 在每次列表返回时填充。
+static std::map<std::string,std::vector<FileInfo>> g_remoteListCache;
+
+struct LocDropItem { KNOWNFOLDERID fid; const wchar_t* name; };
+static const LocDropItem g_locDropItems[kLocDropN] = {
+    { FOLDERID_Desktop,        L"桌面" },
+    { FOLDERID_Downloads,      L"下载" },
+    { FOLDERID_Documents,      L"文档" },
+    { FOLDERID_Pictures,       L"图片" },
+    { FOLDERID_Videos,         L"视频" },
+    { FOLDERID_Music,          L"音乐" },
+    { FOLDERID_Profile,    L"用户文件夹" },
+    { FOLDERID_ComputerFolder, L"此电脑" },
+};
+
+// ---- 本地下拉：Xftp 样式，每项带真实文件夹图标（owner-draw）----
+// AppendMenuW(MF_OWNERDRAW) 时，WM_MEASUREITEM/WM_DRAWITEM 由 WndProc 回调。
+// ds->hwndItem 是 HMENU，ds->itemData 是 MF_STRING 传入的显示名 wchar_t*。
+struct LocDropDrawData {
+    std::wstring targets[kLocDropN]; // 每项完整路径（供打开/图标用）
+};
+static LocDropDrawData g_locDropDraw;
+static void localDropMeasureItem(HWND hwnd, MEASUREITEMSTRUCT* mi);
+static void localDropDrawItem(HWND hwnd, DRAWITEMSTRUCT* ds);
+static void localDropLoadIcons();   // 预取图标，定义在后
+
+static void showLocalDrop(HWND hwnd){
+    HMENU m=CreatePopupMenu();
+    int added=0;
+    for(int i=0;i<kLocDropN;++i){
+        PWSTR p=nullptr;
+        // Xftp：直接用本地化名称（桌面/下载/文档/…），与资源管理器侧栏一致。
+        // （SHGetFileInfoW(SHGFI_DISPLAYNAME) 会返回父目录名如 "gao52"，故不用）
+        const wchar_t* disp=g_locDropItems[i].name;
+        std::wstring path;
+        if(g_locDropItems[i].fid==FOLDERID_ComputerFolder){
+            // 此电脑：无单一文件路径，owner-draw 用计算机图标
+            AppendMenuW(m,MF_OWNERDRAW|MF_STRING,kLocDropBase+i,disp);
+            g_locDropDraw.targets[i]=L"";
+            ++added; continue;
+        }
+        if(SUCCEEDED(SHGetKnownFolderPath(g_locDropItems[i].fid,0,nullptr,&p))){
+            path=p;
+            CoTaskMemFree(p);
+            AppendMenuW(m,MF_OWNERDRAW|MF_STRING,kLocDropBase+i,disp);
+            g_locDropDraw.targets[i]=path;
+            ++added;
+        }
+    }
+    if(!added) AppendMenuA(m,MF_STRING|MF_GRAYED,0,"(empty)");
+    localDropLoadIcons();   // 在 UI 线程预取图标，供 owner-draw 使用
+    // Xftp：下拉宽度 = 路径框宽度（owner-draw 用 g_dropTargetW 对齐）
+    { RECT pr; GetWindowRect(g_locPath,&pr); g_dropTargetW = pr.right-pr.left; }
+    // Xftp：下拉出现在本地路径框正下方（对齐路径框左边）
+    RECT rc; GetWindowRect(g_locPath,&rc);
+    POINT pt{rc.left,rc.bottom};
+    int cmd=(int)TrackPopupMenu(m,TPM_RETURNCMD|TPM_RIGHTBUTTON|TPM_NONOTIFY,
+        pt.x,pt.y,0,hwnd,nullptr);
+    DestroyMenu(m);
+    if(cmd>=kLocDropBase && cmd<kLocDropBase+kLocDropN){
+        const LocDropItem& it=g_locDropItems[cmd-kLocDropBase];
+        if(it.fid==FOLDERID_ComputerFolder){
+            // 此电脑：打开 SHBrowseForFolder 选盘符
+            BROWSEINFOW bi={}; wchar_t sel[MAX_PATH];
+            bi.hwndOwner=hwnd; bi.lpszTitle=L"选择驱动器";
+            bi.ulFlags=BIF_RETURNONLYFSDIRS|BIF_NEWDIALOGSTYLE;
+            LPITEMIDLIST pidl=SHBrowseForFolderW(&bi);
+            if(pidl){ if(SHGetPathFromIDListW(pidl,sel)){ navLocal(hwnd,wideToUtf8(sel)); } ILFree(pidl); }
+            return;
+        }
+        const std::wstring& tgt=g_locDropDraw.targets[cmd-kLocDropBase];
+        if(!tgt.empty()) navLocal(hwnd,wideToUtf8(tgt));
+    }
+}
+
+// ---- owner-draw 实现：本地下拉图标（真实文件夹图标，Xftp 样式）----
+// 用 SHGetFileInfoW(SHGFI_ICON|SHGFI_SMALLICON) 取每项的图标，缓存到静态表。
+static HICON g_locDropIcons[kLocDropN]={};
+static void localDropLoadIcons(){
+    for(int i=0;i<kLocDropN;++i){
+        if(g_locDropIcons[i]) continue;
+        if(g_locDropItems[i].fid==FOLDERID_ComputerFolder){
+            // 此电脑用「计算机」图标
+            SHFILEINFOW sfi{};
+            if(SHGetFileInfoW(L"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}",0,&sfi,sizeof(sfi),
+                SHGFI_ICON|SHGFI_SMALLICON)) g_locDropIcons[i]=sfi.hIcon;
+            continue;
+        }
+        const std::wstring& p=g_locDropDraw.targets[i];
+        if(p.empty()) continue;
+        SHFILEINFOW sfi{};
+        if(SHGetFileInfoW(p.c_str(),0,&sfi,sizeof(sfi),SHGFI_ICON|SHGFI_SMALLICON))
+            g_locDropIcons[i]=sfi.hIcon;
+    }
+}
+static void localDropMeasureItem(HWND hwnd, MEASUREITEMSTRUCT* mi){
+    // Xftp：下拉菜单宽度 = 路径框宽度（在 showLocalDrop 里设置 g_dropTargetW）
+    mi->itemWidth = g_dropTargetW>0 ? g_dropTargetW : DPI(180);
+    mi->itemHeight= DPI(20);
+}
+static HICON localDropIcon(int id){
+    int i=id-kLocDropBase;
+    if(i<0||i>=kLocDropN) return nullptr;
+    if(!g_locDropIcons[i]) localDropLoadIcons();
+    return g_locDropIcons[i];
+}
+static void localDropDrawItem(HWND hwnd, DRAWITEMSTRUCT* ds){
+    HDC dc=ds->hDC; RECT rc=ds->rcItem;
+    bool sel=(ds->itemState & ODS_SELECTED)!=0;
+    const ThemePal& th=ThemeCol();
+    // Xftp：悬停/选中 = 浅蓝高亮，文字深色
+    COLORREF bg = sel? RGB(229,241,255): th.menuBg;
+    COLORREF fg = sel? RGB(0,0,0): th.text;
+    HBRUSH b=CreateSolidBrush(bg); FillRect(dc,&rc,b); DeleteObject(b);
+    // 图标：16x16，左侧留 4px
+    HICON ic=localDropIcon((int)ds->itemID);
+    if(ic) DrawIconEx(dc, rc.left+DPI(4), rc.top+(rc.bottom-rc.top-DPI(16))/2,
+                      ic, DPI(16),DPI(16),0,nullptr,DI_NORMAL);
+    // 文本：图标右侧（owner-draw 的显示名在 itemData）
+    RECT tr=rc; tr.left += DPI(4)+DPI(16)+DPI(6);
+    const wchar_t* txt=(const wchar_t*)ds->itemData;
+    SetBkMode(dc,TRANSPARENT); SetTextColor(dc,fg);
+    DrawTextW(dc,txt?txt:L"",-1,&tr,DT_SINGLELINE|DT_VCENTER|DT_LEFT);
+}
+
+static void showRemoteDrop(HWND hwnd){
+    HMENU m=CreatePopupMenu();
+    int added=0;
+    std::string cur=g_remoteDir; if(cur.empty()) cur="/";
+    // 1) 上级目录 ".."
+    std::string up=remoteParent(cur); if(up.empty()) up="/";
+    AppendMenuW(m,MF_STRING,kRemDropBase,(utf8ToWide(up)+L"  (..)").c_str());
+    ++added;
+    AppendMenuW(m,MF_SEPARATOR,0,nullptr);
+    // 2) 同级目录：从父目录列表缓存取（父目录里的其它子目录）。
+    //    缓存由 WM_APP_LISTING 按路径填充；导航经过的目录都在其中，
+    //    因此父目录的同级项无需再走网络。取不到时回退为当前目录子目录。
+    int n=0;
+    // P0: never do network I/O on the UI thread here. sftpList/ftp.list/webdavList
+    // take the same per-tab lock that a concurrent transfer holds for its whole
+    // duration, so a synchronous list would freeze the window until the transfer
+    // ends. Use the parent-directory cache filled by WM_APP_LISTING; when it is
+    // absent, fall back to the current remote list's subdirectories (best effort).
+    {
+        std::vector<FileInfo> sib;
+        std::string nd=up; while(nd.size()>1 && nd[nd.size()-1]=='/') nd.erase(nd.size()-1);
+        std::map<std::string,std::vector<FileInfo>>::iterator it=g_remoteListCache.find(nd);
+        if(it!=g_remoteListCache.end()){
+            sib=it->second;
+        } else {
+            for(size_t i=0;i<g_remoteList.size();++i)
+                if(g_remoteList[i].isDir) sib.push_back(g_remoteList[i]);
+        }
+        for(size_t i=0;i<sib.size() && n<kRemDropMax;++i){
+            const FileInfo& fi=sib[i];
+            if(!fi.isDir) continue;
+            if(fi.name=="."||fi.name=="..") continue;
+            if(fi.name==cur) continue;          // 当前目录本身不算「同级」
+            std::string full=up=="/" ? "/"+fi.name : up+"/"+fi.name;
+            AppendMenuW(m,MF_STRING,kRemDropBase+1+n,utf8ToWide(fi.name).c_str());
+            g_remDropTargets[n]=full;
+            ++n; ++added;
+        }
+    }
+    if(n==0) AppendMenuA(m,MF_STRING|MF_GRAYED,0,"(no sibling dirs)");
+    RECT rc; GetWindowRect(g_remHist,&rc);
+    POINT pt{rc.left,rc.bottom};
+    int cmd=(int)TrackPopupMenu(m,TPM_RETURNCMD|TPM_RIGHTBUTTON|TPM_NONOTIFY,
+        pt.x,pt.y,0,hwnd,nullptr);
+    DestroyMenu(m);
+    if(cmd==kRemDropBase){ navRemote(hwnd,up); return; }
+    if(cmd>=kRemDropBase+1 && cmd<kRemDropBase+1+kRemDropMax){
+        int idx=cmd-(kRemDropBase+1);
+        if(idx>=0 && idx<n) navRemote(hwnd,g_remDropTargets[idx]);
+    }
 }
 
 // Address-bar history menu for the remote pane (L-06).

@@ -96,6 +96,18 @@ static SOCKET socksDialProxy(std::string& why){
     why = "connect to proxy " + g_socksAddr + ":" + std::to_string(g_socksPort) + " (WSA)";
     return INVALID_SOCKET;
 }
+// P1: read exactly `len` bytes from a blocking socket. SOCKS replies are variable
+// length, so a single recv() can return a short chunk or leave residual bytes that
+// the following protocol (SSH/FTP) would misparse.
+static bool socksRecvExact(SOCKET s, void* buf, size_t len){
+    size_t off=0;
+    while(off<len){
+        int n=recv(s,(char*)buf+off,(int)(len-off),0);
+        if(n<=0) return false;
+        off+=(size_t)n;
+    }
+    return true;
+}
 // Full SOCKS handshake: ask the proxy to open dstHost:dstPort.
 // Returns a connected socket, or INVALID_SOCKET with reason in why.
 static SOCKET socksConnect(const std::string& dstHost,int dstPort,std::string& why){
@@ -183,9 +195,23 @@ static SOCKET socksConnect(const std::string& dstHost,int dstPort,std::string& w
         buf[off]=(unsigned char)((dstPort>>8)&0xFF); buf[off+1]=(unsigned char)(dstPort&0xFF);
         if(send(s,(char*)buf,off+2,0)==SOCKET_ERROR) return fail("socks5 request send");
     }
-    memset(buf,0,10); n=recv(s,(char*)buf,10,0);
-    if(n<2) return fail("socks5 short reply");
-    if(buf[1]!=0x00) return fail("socks5 connect failed (code "+std::to_string(buf[1])+")");
+    // P1: parse the full SOCKS5 reply: VER REP RSV ATYP, then BND.ADDR
+    // (4 or 16 bytes, or 1 length byte + host) and BND.PORT. The old fixed
+    // 10-byte read left residual bytes in the stream for ATYP=4/3, corrupting
+    // the subsequent SSH/FTP handshake.
+    {
+        unsigned char head[4];
+        if(!socksRecvExact(s,head,sizeof(head))) return fail("socks5 short reply");
+        if(head[0]!=5) return fail("socks5 bad reply version");
+        if(head[1]!=0x00) return fail("socks5 connect failed (code "+std::to_string(head[1])+")");
+        size_t addrLen=0;
+        if(head[3]==1) addrLen=4;
+        else if(head[3]==4) addrLen=16;
+        else if(head[3]==3){ unsigned char l=0; if(!socksRecvExact(s,&l,1)) return fail("socks5 short reply"); addrLen=l; }
+        else return fail("socks5 bad ATYP");
+        unsigned char skip[300];
+        if(addrLen+2>sizeof(skip) || !socksRecvExact(s,skip,addrLen+2)) return fail("socks5 short reply");
+    }
     return s;
 }
 

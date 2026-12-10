@@ -21,24 +21,23 @@ static const LPARAM TV_FOLDER = -1;
 static std::string folderOf(const Session& s) { return s.folder; }
 
 // §8 验收：首次运行且尚无分组时，种入 Xftp 式会话分组树
-// （Linux / 库 / 控制面板 / 此电脑 / 网络），并把现有会话挂到分组下，
-// 使会话栏呈现「≥3 个可展开分组」。保存后 g_folders 非空，下次启动不再重复。
+// （默认一个「Linux」分组），并把现有会话挂到分组下，
+// 使会话栏呈现「≥1 个可展开分组」。保存后 g_folders 非空，下次启动不再重复。
 static void seedXftpSessionTree() {
     struct G { const char* name; const char* proto; int port; };
+    // Xftp 会话栏只按「会话分组」（Linux/SFTP/FTP…）归类，不会出现资源管理器
+    // 的「库/控制面板/此电脑/网络」——那些是 Shell 命名空间节点，不属于会话树。
+    // 此处只种入一个合理的默认会话分组；其余分组由用户在界面里新建。
     static const G groups[] = {
         { "Linux",     "SFTP", 22 },
-        { "库",        "FTP",  21 },
-        { "控制面板",  "FTP",  21 },
-        { "此电脑",    "FTP",  21 },
-        { "网络",      "FTP",  21 },
     };
     for (auto& g : groups) {
         FolderAttr fa; fa.name = g.name; fa.proto = g.proto; fa.port = g.port;
         g_folders.push_back(fa);
     }
-    // 把已有会话挂到分组下（有主机名的挂 Linux，其余挂库），使其成为子节点。
+    // 把已有会话挂到分组下（有主机名的挂 Linux，其余也挂 Linux），使其成为子节点。
     for (auto& s : g_sessions) {
-        if (s.folder.empty()) s.folder = s.host.empty() ? "库" : "Linux";
+        if (s.folder.empty()) s.folder = "Linux";
     }
     saveSessions();
 }
@@ -51,6 +50,19 @@ static void sessionTreeBuild() {
     std::string filter = wideToUtf8(g_sessFilter);
     for (auto& c : filter) c = (char)tolower((unsigned char)c);
 
+    // Xftp 会话栏的根节点是「所有会话」，分组和会话都挂在它下面。之前的版本
+    // 把分组直接插到 TVI_ROOT，第一眼就少了一层，属性表也无法显示汇总态。
+    TVINSERTSTRUCTW root{};
+    root.hParent = TVI_ROOT;
+    root.hInsertAfter = TVI_LAST;
+    root.item.mask = TVIF_TEXT | TVIF_PARAM | TVIF_IMAGE | TVIF_SELECTEDIMAGE;
+    std::wstring rootLabel = W(S_ALLSESSIONS);
+    root.item.pszText = (LPWSTR)rootLabel.c_str();
+    root.item.lParam = (LPARAM)-1000000;   // 特殊值：既不是会话索引也不是分组索引
+    root.item.iImage = 0;
+    root.item.iSelectedImage = 0;
+    HTREEITEM hAll = (HTREEITEM)SendMessageW(g_sess, TVM_INSERTITEMW, 0, (LPARAM)&root);
+
     // Insert a folder path, returning its HTREEITEM (creating parents as needed).
     std::map<std::wstring, HTREEITEM> folderItems;
     std::function<HTREEITEM(const std::string&)> ensureFolder;
@@ -58,8 +70,8 @@ static void sessionTreeBuild() {
         std::wstring wpath = utf8ToWide(path);
         auto it = folderItems.find(wpath);
         if (it != folderItems.end()) return it->second;
-        // Recurse on the parent segment first.
-        HTREEITEM parent = TVI_ROOT;
+        // Recurse on the parent segment first. Groups sit under 「所有会话」.
+        HTREEITEM parent = hAll;
         std::string::size_type sl = path.find_last_of("/\\");
         if (sl != std::string::npos) parent = ensureFolder(path.substr(0, sl));
         std::string leaf = (sl == std::string::npos) ? path : path.substr(sl + 1);
@@ -93,7 +105,7 @@ static void sessionTreeBuild() {
         std::string hay = s.name + " " + s.host + " " + s.user + " " + s.proto;
         for (auto& c : hay) c = (char)tolower((unsigned char)c);
         if (!filter.empty() && hay.find(filter) == std::string::npos) continue;
-        HTREEITEM parent = TVI_ROOT;
+        HTREEITEM parent = hAll;
         if (!s.folder.empty()) parent = ensureFolder(s.folder);
         TVINSERTSTRUCTW tv{};
         tv.hParent = parent;
@@ -111,6 +123,7 @@ static void sessionTreeBuild() {
         SendMessageW(g_sess, TVM_INSERTITEMW, 0, (LPARAM)&tv);
     }
     // Expand all folders so the tree reads like Xftp's flat-but-grouped list.
+    SendMessageW(g_sess, TVM_EXPAND, TVE_EXPAND, (LPARAM)hAll);
     for (auto& kv : folderItems)
         SendMessageW(g_sess, TVM_EXPAND, TVE_EXPAND, (LPARAM)kv.second);
     SendMessageW(g_sess, WM_SETREDRAW, TRUE, 0);
@@ -171,12 +184,14 @@ static void sessionPropsFill(int idx) {
     if (idx < 0 || idx >= (int)g_sessions.size()) {
         struct Row { int key; std::string val; };
         Row rows[] = {
+            // 对齐 Xftp 实际截图（不是旧文档里的「链接 2 项 / FTP」）：
+            // 名称=所有会话、类型=文件夹、协议=SFTP、端口=22。
             { DK_PROP_NAME, wideToUtf8(W(S_ALLSESSIONS)) },
-            { DK_PROP_LINK, "2" },
+            { DK_PROP_TYPE, wideToUtf8(W(S_COL_DIR)) },
             { DK_PROP_SUB,  "0" },
             { DK_PROP_HOST, "" },
             { DK_PROP_USER, "" },
-            { DK_PROP_PROTO,"FTP" },
+            { DK_PROP_PROTO,"SFTP" },
             { DK_PROP_PORT, "22" },
             { DK_PROP_DESC, "" },
         };
@@ -250,7 +265,7 @@ static void sessionConnect(int idx) {
       t.socksAddr = g_cfgSocksAddr; t.socksUser = g_cfgSocksUser;
       t.socksPass = g_cfgSocksPass; t.socksExclude = g_cfgSocksExclude;
       if (!s.keyPath.empty()) { t.keyPath = s.keyPath; t.useKey = 1; }
-      if (!s.jumpHost.empty()) { t.jumpHost = s.jumpHost; t.jumpUser = s.jumpUser; }
+      if (!s.jumpHost.empty()) { t.jumpHost = s.jumpHost; t.jumpUser = s.jumpUser; t.jumpPass = s.jumpPass; }
     }
     // S-03: if the session references an authentication profile, the profile's
     // auth variables override the session's own credentials (host/port/proto

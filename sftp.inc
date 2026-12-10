@@ -95,6 +95,23 @@ static bool sftpNameSafe(const std::string& p) {
 // Wrap a value as a quoted sftp batch argument (quotes are pre-validated away).
 static std::string sftpQuote(const std::string& in){ return "\"" + in + "\""; }
 
+// ---- P0#4 recursive chmod / run 远程命令注入防护 ----
+// Wrap a path for a remote shell command using single quotes, escaping any
+// embedded single quote as '\'' (end-quote, literal-quote, begin-quote).
+// A path so wrapped is safe against spaces, $, `, ;, |, &, $( ), backticks etc.
+// sftpNameSafe has already stripped embedded double quotes and newlines, but
+// single quotes are still legal on disk so we must handle them here.
+static std::string sftpShellQuote(const std::string& in){
+    std::string out; out.reserve(in.size() + 4);
+    out.push_back('\'');
+    for (char c : in) {
+        if (c == '\'') out.append("'\\''");
+        else out.push_back(c);
+    }
+    out.push_back('\'');
+    return out;
+}
+
 // Fetch the last libssh2 error as a human-readable string.
 static std::string sftpLastErr(LIBSSH2_SESSION* s){
     char* msg = nullptr;
@@ -207,39 +224,42 @@ static SOCKET sftpTcpConnect(const std::string& host, int port, std::string& why
     return s;
 }
 
-// Authenticate the session. Tries password (unless an SSH key is configured),
-// then public key from the per-tab keyPath (B-11: each tab carries its own
-// auth snapshot, so no cross-tab leakage). Returns true on success.
-static bool sftpAuth(LIBSSH2_SESSION* sess, std::string& why){
-    // S-04: PKCS#11 token auth is configured through per-tab pkcs11Path/usePkcs11,
-    // but the in-tree libssh2 build exposes no PKCS#11 API (no
-    // libssh2_userauth_publickey_pkcs11). When enabled we fall back to key/
-    // password auth; sftpConnect logs the note.
-    const TabCtx& tc=curCtx();
-    bool usePass = !tc.useKey && !g_sftp.pass.empty();
+// Authenticate `sess` as an explicit account. Parameterised so the jump host and
+// the target can use different credentials (P0: the old code always authenticated
+// with the TARGET user/password, leaking the target password to the jump host).
+// S-04: PKCS#11 token auth is configured per tab but the in-tree libssh2 build
+// exposes no PKCS#11 API, so we fall back to key/password auth.
+static bool sftpAuthAs(LIBSSH2_SESSION* sess, const std::string& user, const std::string& pass,
+                       bool useKey, const std::string& keyPath, const std::string& certPath,
+                       std::string& why){
+    bool usePass = !useKey && !pass.empty();
     if(usePass){
-        if(libssh2_userauth_password(sess, g_sftp.user.c_str(), g_sftp.pass.c_str()) == 0)
+        if(libssh2_userauth_password(sess, user.c_str(), pass.c_str()) == 0)
             return true;
         // fall through to key auth if password failed
     }
-    if(tc.useKey && !tc.keyPath.empty()){
-        // S-05: OpenSSH CA certificate auth. If a user certificate (cert-v01,
-        // e.g. id_ed25519-cert.pub) is configured, pass it as the public-key
-        // file with tc.keyPath as the private key. libssh2 detects the cert
-        // format and signs with the certificate; the server verifies it was
-        // issued by a trusted CA.
-        if(!tc.certPath.empty()){
-            if(libssh2_userauth_publickey_fromfile(sess, g_sftp.user.c_str(),
-                    tc.certPath.c_str(), tc.keyPath.c_str(), nullptr) == 0)
+    if(useKey && !keyPath.empty()){
+        // S-05: OpenSSH CA certificate auth. A configured user certificate
+        // (cert-v01, e.g. id_ed25519-cert.pub) is passed as the public-key file
+        // with keyPath as the private key; libssh2 signs with the certificate.
+        if(!certPath.empty()){
+            if(libssh2_userauth_publickey_fromfile(sess, user.c_str(),
+                    certPath.c_str(), keyPath.c_str(), nullptr) == 0)
                 return true;
             // Fall through: some servers expect plain key auth even with a cert.
         }
-        if(libssh2_userauth_publickey_fromfile(sess, g_sftp.user.c_str(),
-                tc.keyPath.c_str(), tc.keyPath.c_str(), nullptr) == 0)
+        if(libssh2_userauth_publickey_fromfile(sess, user.c_str(),
+                keyPath.c_str(), keyPath.c_str(), nullptr) == 0)
             return true;
     }
     why = "authentication failed (" + sftpLastErr(sess) + ")";
     return false;
+}
+
+// Authenticate the target session with the per-tab auth snapshot (B-11).
+static bool sftpAuth(LIBSSH2_SESSION* sess, std::string& why){
+    const TabCtx& tc=curCtx();
+    return sftpAuthAs(sess, g_sftp.user, g_sftp.pass, tc.useKey, tc.keyPath, tc.certPath, why);
 }
 
 // Connect (or reconnect) the persistent SFTP session. Returns true if a live
@@ -286,9 +306,34 @@ static bool sftpConnect(HWND hwnd, std::string& why){
             why = "jump SSH handshake failed: " + sftpLastErr(jSess);
             libssh2_session_free(jSess); closesocket(s); sftpCsUnlock(); return false;
         }
-        if(!sftpAuth(jSess, why)){
-            libssh2_session_disconnect_ex(jSess, SSH_DISCONNECT_BY_APPLICATION, "jump auth failed", "");
-            libssh2_session_free(jSess); closesocket(s); sftpCsUnlock(); return false;
+        // P0: the jump host is a separate trust boundary. Verify its host key just
+        // like the target instead of blindly trusting it (MITM on the first hop).
+        {
+            std::string jhp = jumpHost + ":" + std::to_string(curCtx().jumpPort);
+            if(!sftpCheckHostKey(jSess, jhp, why)){
+                libssh2_session_disconnect_ex(jSess, SSH_DISCONNECT_BY_APPLICATION, "jump host key rejected", "");
+                libssh2_session_free(jSess); closesocket(s); sftpCsUnlock(); return false;
+            }
+        }
+        // P0: authenticate AS the jump account. Reusing the target credentials here
+        // sent the target password to the jump host. Only reuse them when the jump
+        // user is the same account (or unset, preserving old configurations).
+        {
+            const TabCtx& jc = curCtx();
+            std::string jUser = jc.jumpUser.empty() ? g_sftp.user : jc.jumpUser;
+            bool sameAcct = (jUser == g_sftp.user);
+            // Prefer the dedicated jump password. Only when it is unset and the
+            // jump account is the same as the target do we reuse the target
+            // password/keys (a different account must never receive them).
+            std::string jPass = !jc.jumpPass.empty() ? jc.jumpPass
+                                : (sameAcct ? g_sftp.pass : std::string());
+            if(!sftpAuthAs(jSess, jUser, jPass,
+                           sameAcct && jc.useKey,
+                           sameAcct ? jc.keyPath  : std::string(),
+                           sameAcct ? jc.certPath : std::string(), why)){
+                libssh2_session_disconnect_ex(jSess, SSH_DISCONNECT_BY_APPLICATION, "jump auth failed", "");
+                libssh2_session_free(jSess); closesocket(s); sftpCsUnlock(); return false;
+            }
         }
         // 2) Open a direct-tcpip channel to the real target.
         LIBSSH2_CHANNEL* jCh = libssh2_channel_direct_tcpip(jSess, g_sftp.host.c_str(), g_sftp.port);
@@ -425,7 +470,10 @@ static bool sftpTest(HWND hwnd, std::string& why){
 
 // Convert a libssh2 LIBSSH2_SFTP_ATTRIBUTES entry into the shared FileInfo.
 static void sftpAttrToFileInfo(const std::string& name, LIBSSH2_SFTP_ATTRIBUTES& a, FileInfo& fi){
-    fi.name = name;
+    // P0#5: remote names can still carry characters that are illegal on Windows
+    // (backslash, colon, *, ?, etc.). Sanitize once so the local file path
+    // constructed later cannot be tricked into escaping g_localDir.
+    fi.name = sanitizeFilename(name);
     fi.size = a.filesize;
     fi.isDir = (a.permissions & LIBSSH2_SFTP_S_IFMT) == LIBSSH2_SFTP_S_IFDIR;
     fi.isLink = (a.permissions & LIBSSH2_SFTP_S_IFMT) == LIBSSH2_SFTP_S_IFLNK;
@@ -528,7 +576,10 @@ static bool sftpGet(HWND hwnd, const std::string& rfile, const std::string& lfil
     unsigned long long done = offset, fileBytes = 0;
     DWORD t0 = GetTickCount(), lastPost = 0;
     bool ok = true;
+    bool cancelled = false;
+    LONG csnap = cancelSnapshot();   // P0: abort if the user disconnects mid-transfer
     for(;;){
+        if(cancelPending(csnap)){ cancelled = true; break; }
         ssize_t n = libssh2_sftp_read(fh, buf, sizeof(buf));
         if(n == 0) break;
         if(n < 0){ ok = false; postLog(hwnd, "SFTP download: read error " + sftpLastErr(g_sftp.sess)); break; }
@@ -546,6 +597,7 @@ static bool sftpGet(HWND hwnd, const std::string& rfile, const std::string& lfil
     fclose(fp);
     libssh2_sftp_close_handle(fh);
     sftpCsUnlock();
+    if(cancelled){ postLog(hwnd, "SFTP download cancelled: " + name); ok = false; }
     if(ok){
         char sp[64]; double secs=(GetTickCount()-t0)/1000.0;
         if(secs>0.01) sprintf(sp," at %.1f KB/s",fileBytes/1024.0/secs); else sp[0]=0;
@@ -595,8 +647,11 @@ static bool sftpPut(HWND hwnd, const std::string& lfile, const std::string& rfil
     unsigned long long done = offset, uploadBytes = 0;
     DWORD t0 = GetTickCount(), lastPost = 0;
     bool ok = true;
+    bool cancelled = false;
+    LONG csnap = cancelSnapshot();   // P0: abort if the user disconnects mid-transfer
     size_t n;
     while((n = fread(buf, 1, sizeof(buf), fp)) > 0){
+        if(cancelPending(csnap)){ cancelled = true; break; }
         size_t off = 0;
         while(off < n){
             ssize_t w = libssh2_sftp_write(fh, buf + off, n - off);
@@ -617,6 +672,7 @@ static bool sftpPut(HWND hwnd, const std::string& lfile, const std::string& rfil
     fclose(fp);
     libssh2_sftp_close_handle(fh);
     sftpCsUnlock();
+    if(cancelled){ postLog(hwnd, "SFTP upload cancelled: " + name); ok = false; }
     if(ok){
         char sp[64]; double secs=(GetTickCount()-t0)/1000.0;
         if(secs>0.01) sprintf(sp," at %.1f KB/s",uploadBytes/1024.0/secs); else sp[0]=0;
@@ -764,10 +820,17 @@ static bool sftpChmod(HWND hwnd, const std::string& path, const std::string& mod
     // Strategy: prefer a remote `find` so the traversal is done server-side
     // (one round trip). `find`/`chmod` may be absent on minimal SFTP servers, so
     // fall back to a client-side readdir recursion.
-    {   // quote the path for the remote shell; reject embedded quotes (sftpNameSafe already did).
+    // P0#4: the path is shell-quoted (single-quote + embedded-quote escape) so
+    // spaces, $, `, ;, |, &, $( ), backticks, etc. in legitimate filenames
+    // cannot break out of the command. The mode argument is emitted as the
+    // already-validated unsigned integer (`perm`) rather than the raw user string,
+    // so stray `;id` suffixes in the modeSpec cannot reach the shell.
+    {
         std::string q = path;
-        if(q.empty()) q = ".";
-        std::string cmd = "find " + q + " -exec chmod " + m + " {} + 2>/dev/null; echo DONE";
+        if (q.empty()) q = ".";
+        char mb[32]; _snprintf(mb, sizeof(mb), "%lo", (unsigned long)perm);
+        std::string cmd = std::string("find ") + sftpShellQuote(q) +
+            " -exec chmod " + mb + " {} + 2>/dev/null; echo DONE";
         std::string out, err;
         bool ran = sftpRun(hwnd, cmd, out, &err);
         // sftpRun returns true once the channel exec started. A DONE marker in
@@ -776,7 +839,7 @@ static bool sftpChmod(HWND hwnd, const std::string& path, const std::string& mod
         // for "not found" and fall back to client-side recursion in that case.
         bool foundTool = (out.find("DONE") != std::string::npos) &&
                          (err.find("not found") == std::string::npos);
-        if(ran && foundTool){
+        if (ran && foundTool) {
             postLog(hwnd, "SFTP chmod -R ok: " + path + " " + m);
             return true;
         }
@@ -854,11 +917,18 @@ static bool sftpRun(HWND hwnd, const std::string& cmd, std::string& out, std::st
         int spin = 0;
         DWORD deadline = GetTickCount() + 20000;
         bool timedOut = false;
+        const size_t kRunOutCap = 32u * 1024u * 1024u;   // hard cap on captured stdout
         libssh2_channel_set_blocking(ch, 0);   // poll stdout+stderr without deadlock
         for(;;){
+            // P1: enforce the deadline on EVERY iteration. The old code only
+            // checked it in the EAGAIN branch, so a command that keeps producing
+            // output (`yes`, `cat /dev/urandom`) never timed out, growing `out`
+            // until OOM while holding the worker/tab lock.
+            if(GetTickCount() >= deadline){ timedOut = true; break; }
             n = libssh2_channel_read(ch, buf, sizeof(buf));
             if(n > 0){
                 spin = 0;
+                if(out.size() >= kRunOutCap){ timedOut = true; break; }
                 out.append(buf, (size_t)n);
                 if(onChunk) onChunk(std::string(buf, (size_t)n), false);   // G-03: real-time stdout
             } else if(n < 0){

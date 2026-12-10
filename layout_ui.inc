@@ -5,9 +5,35 @@
 
 
 static HWND g_locUp, g_locRefresh, g_remUp, g_remRefresh, g_remHist;
+static HWND g_locBackBtn=nullptr, g_locFwdBtn=nullptr;   // Xftp 前进/后退（本地）
+static HWND g_remBackBtn=nullptr, g_remFwdBtn=nullptr;   // Xftp 前进/后退（远程）
+static HWND g_locDrop=nullptr, g_remDrop=nullptr;   // 路径栏下拉按钮
+static HIMAGELIST g_sessImg=nullptr;  // 会话树图标：文件夹 + 会话
 static HWND g_hintBar=nullptr;   // Xftp 风格提示条（"要添加当前会话..."）
+
+// 状态栏底色：#F0F0F0，整条到底，不画任何连接色带。
+// 用户明确要求窗口最底部不出现横线：已连接/未连接都不铺 8px 色带。
+// 主窗口 WM_NCCALCSIZE 仍把客户区扩到窗口底（保留这 8px 由状态栏填充），
+// 否则 Win11 会在窗口最底部露出 DWM 边框线。
+static LRESULT CALLBACK StatusBandProc(HWND h, UINT m, WPARAM wp, LPARAM lp,
+                                       UINT_PTR idSub, DWORD_PTR ref) {
+    (void)idSub; (void)ref;
+    if (m == WM_ERASEBKGND) {
+        HDC dc = (HDC)wp; RECT rc; GetClientRect(h, &rc);
+        HBRUSH bg = CreateSolidBrush(RGB(0xF0, 0xF0, 0xF0));
+        FillRect(dc, &rc, bg); DeleteObject(bg);
+        return TRUE;
+    }
+    return DefSubclassProc(h, m, wp, lp);
+}
+// 连接状态变化后刷新状态栏（保留接口，当前无色带可刷新）。
+static void statusBandRefresh(){ if (g_status) InvalidateRect(g_status, nullptr, TRUE); }
+
 static HWND g_sessMag=nullptr;   // 会话搜索框右侧放大镜按钮（18px）
-// Xftp 提示条：白底 + 左侧信息图标 + 浅灰底文字，1px 下边框分隔。自绘以对齐观感。
+// Xftp 提示条实测（用户 2026-12-06 提供的原图，优先于 spec §2.4 的旧描述）：
+//   背景 #F0F0F0；左侧是纯黑 1px 细线的「方框 + 号」图标（不是蓝色信息圆点）；
+//   文字浅灰 #8A8A8A（ClearType 采样主色 144,144,144，不是深黑 #1E1E1E）；
+//   图标 x=10、文字 x=28，无上下边框。
 static LRESULT CALLBACK HintBarProc(HWND h, UINT m, WPARAM wp, LPARAM lp,
                                     UINT_PTR idSub, DWORD_PTR ref) {
     (void)idSub; (void)ref;
@@ -16,22 +42,36 @@ static LRESULT CALLBACK HintBarProc(HWND h, UINT m, WPARAM wp, LPARAM lp,
         case WM_PAINT: {
             PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps);
             RECT rc; GetClientRect(h, &rc);
-            HBRUSH b = CreateSolidBrush(RGB(250, 250, 250));
+            HBRUSH b = CreateSolidBrush(ThemeCol().hintBg);
             FillRect(dc, &rc, b); DeleteObject(b);
-            HPEN pen = CreatePen(PS_SOLID, 1, RGB(217, 217, 217));
-            HGDIOBJ op = SelectObject(dc, pen);
-            MoveToEx(dc, rc.left, rc.bottom - 1, nullptr);
-            LineTo(dc, rc.right, rc.bottom - 1);
-            SelectObject(dc, op); DeleteObject(pen);
-            // 左侧 info 图标（系统标准）
-            int cx = DPI(20);
-            DrawIconEx(dc, DPI(4), (rc.bottom - DPI(16)) / 2,
-                LoadIconW(nullptr, IDI_INFORMATION), DPI(16), DPI(16), 0, nullptr, DI_NORMAL);
+
+            // 黑线「方框 + 号」图标：外框约 12×12 @ x10,y(center-6)，
+            // 右下角 7×7 的 +。用 1px 黑 pen 画，不用系统蓝色 info 图标。
+            int ix = DPI(10), iy = (rc.top + rc.bottom - DPI(14)) / 2;
+            HPEN pen = CreatePen(PS_SOLID, 1, RGB(21, 24, 30));
+            HGDIOBJ oldPen = SelectObject(dc, pen);
+            // 方框 12×10：左侧双竖线（x 与 x+3），上/下横线，右侧下半开口
+            int bx = ix, by = iy + DPI(1), bw = DPI(12), bh = DPI(10);
+            MoveToEx(dc, bx + DPI(3), by, nullptr); LineTo(dc, bx + bw, by);   // top
+            LineTo(dc, bx + bw, by + bh - DPI(3));                            // right (partial)
+            MoveToEx(dc, bx, by, nullptr); LineTo(dc, bx, by + bh);           // left outer
+            MoveToEx(dc, bx + DPI(3), by, nullptr); LineTo(dc, bx + DPI(3), by + bh); // left inner
+            MoveToEx(dc, bx, by + bh, nullptr); LineTo(dc, bx + bw - DPI(3), by + bh); // bottom
+            // + 号：右下角外侧，横竖各 6px
+            int px = bx + bw - DPI(1), py = by + bh - DPI(2);
+            MoveToEx(dc, px - DPI(3), py, nullptr); LineTo(dc, px + DPI(3), py);
+            MoveToEx(dc, px, py - DPI(3), nullptr); LineTo(dc, px, py + DPI(3));
+            SelectObject(dc, oldPen); DeleteObject(pen);
+
             SetBkMode(dc, TRANSPARENT);
-            SetTextColor(dc, RGB(60, 66, 76));
+            SetTextColor(dc, g_theme==1 ? RGB(150,150,150) : RGB(144,144,144));
+            // 提示条字号 12px em（Xftp 墨迹 12px，正文 11px，这里单独 +1）。
+            HFONT hf = TabFont();
+            HGDIOBJ oldFont = SelectObject(dc, hf);
             wchar_t txt[512]; GetWindowTextW(h, txt, 512);
-            RECT trc = rc; trc.left = cx + DPI(2);
+            RECT trc = rc; trc.left = DPI(28);
             DrawTextW(dc, txt, -1, &trc, DT_SINGLELINE | DT_LEFT | DT_VCENTER);
+            SelectObject(dc, oldFont);
             EndPaint(h, &ps);
             return 0;
         }
@@ -65,14 +105,10 @@ static void DrawAddrBtn(LPDRAWITEMSTRUCT ds) {
     int st = (it == g_addrState.end()) ? 0 : it->second;
     bool hover = (st & 1) != 0, down = (st & 2) != 0;
     HDC dc = ds->hDC; RECT rc = ds->rcItem;
-    HBRUSH b = CreateSolidBrush(down ? RGB(198, 218, 246) : hover ? RGB(228, 238, 252) : RGB(250, 250, 250));
+    // Xftp 地址栏按钮（spec §2.6）：18×18，hover 中性灰 #D8D8D8、pressed #C8C8C8。
+    HBRUSH b = CreateSolidBrush(down ? RGB(0xC8, 0xC8, 0xC8) : hover ? RGB(0xD8, 0xD8, 0xD8) : ThemeCol().addrBand);
     FillRect(dc, &rc, b); DeleteObject(b);
-    if (hover || down) {
-        HPEN pen = CreatePen(PS_SOLID, 1, down ? RGB(120, 160, 210) : RGB(186, 206, 230));
-        HGDIOBJ op = SelectObject(dc, pen);
-        Rectangle(dc, rc.left, rc.top, rc.right, rc.bottom);
-        SelectObject(dc, op); DeleteObject(pen);
-    }
+    (void)hover; (void)down;
     int id = GetDlgCtrlID(ds->hwndItem);
     int icon = 0;
     switch (id) {
@@ -88,12 +124,35 @@ static void DrawAddrBtn(LPDRAWITEMSTRUCT ds) {
         HICON ico = (HICON)LoadImageW(GetModuleHandleW(nullptr),
             MAKEINTRESOURCEW(icon), IMAGE_ICON, ics, ics, LR_DEFAULTCOLOR);
         if (ico) { DrawIconEx(dc, cx - ics / 2, cy - ics / 2, ico, ics, ics, 0, nullptr, DI_NORMAL); DestroyIcon(ico); }
-    } else if (id == IDC_BROWSE) {
-        // Browse: "..." fits the 26px slot; the localized word "浏览" was clipped
-        // to "C 浏览" at this width.
-        SetBkMode(dc, TRANSPARENT); SetTextColor(dc, RGB(60, 66, 76));
-        DrawTextW(dc, L"...", -1, &rc, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+    } else if (id == IDC_LOCBACK || id == IDC_LOCFWD ||
+               id == IDC_REMBACK || id == IDC_REMFWD) {
+        // Xftp 前进/后退：左/右箭头（内画三角，无需图标资源）。无历史时置灰。
+        int idc = GetDlgCtrlID(ds->hwndItem);
+        bool back = (idc == IDC_LOCBACK || idc == IDC_REMBACK);
+        bool enabled = back ? (idc==IDC_LOCBACK?canLocBack():canRemBack())
+                            : (idc==IDC_LOCFWD ?canLocFwd() :canRemFwd());
+        int aw = DPI(7), ah = DPI(10);
+        int x = rc.left + (rc.right - rc.left - aw) / 2;
+        int y = rc.top + (rc.bottom - rc.top - ah) / 2;
+        POINT tri[3];
+        if (back) { tri[0]={x+aw,y}; tri[1]={x+aw,y+ah}; tri[2]={x,y+ah/2}; }
+        else      { tri[0]={x,y};   tri[1]={x,y+ah};   tri[2]={x+aw,y+ah/2}; }
+        HBRUSH b = CreateSolidBrush(enabled?RGB(60,70,85):RGB(190,190,190));
+        HGDIOBJ op = SelectObject(dc, b);
+        Polygon(dc, tri, 3);
+        SelectObject(dc, op); DeleteObject(b);
+    } else if (id == IDC_LOCDROP || id == IDC_REMDROP) {
+        // 路径栏下拉箭头：实心 ▼（Xftp 地址栏下拉按钮）
+        int w = rc.right - rc.left, h = rc.bottom - rc.top;
+        int aw = DPI(9), ah = DPI(5);
+        int x = rc.left + (w - aw) / 2, y = rc.top + (h - ah) / 2;
+        HBRUSH b = CreateSolidBrush(RGB(90, 96, 106));
+        HGDIOBJ op = SelectObject(dc, b);
+        POINT tri[3] = { {x,y}, {x+aw,y}, {x+aw/2,y+ah} };
+        Polygon(dc, tri, 3);
+        SelectObject(dc, op); DeleteObject(b);
     }
+    // IDC_LOCDROP / IDC_REMDROP 走上面的实心 ▼ 分支；浏览/历史按钮已改为下拉。
 }
 
 static void buildLayout(HWND hwnd) {
@@ -109,13 +168,20 @@ static void buildLayout(HWND hwnd) {
     SetWindowSubclass(g_hintBar, HintBarProc, 1, 0);
 
     // L-02/L-03 session pane: title, live search box, tree, property table.
-    g_sessTitle = CreateWindowExW(0, L"STATIC", W(S_ALLSESSIONS).c_str(),
-        WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE, 0, 0, 0, 0, hwnd,
+    // Xftp 8 原图（1:1）：会话栏左上角标题恒为英文 "Session Manager"，
+    // 即使中文界面也如此；"所有会话" 是树里的根节点，不是这里。
+    // SS_OWNERDRAW 无必要：用 SS_CENTERIMAGE + 自绘背景，并给控件一块固定
+    // 底色画刷，避免静态控件用父窗口 240 灰把 253 底色盖掉。
+    g_sessTitle = CreateWindowExW(0, L"STATIC", L"Session Manager",
+        WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE | WS_CLIPSIBLINGS, 0, 0, 0, 0, hwnd,
         (HMENU)ID_SESSION_TITLE, GetModuleHandleW(nullptr), nullptr);
     SendMessageW(g_sessTitle, WM_SETFONT, (WPARAM)UiFont(), TRUE);
     SetWindowSubclass(g_sessTitle, SessTitleProc, 1, 0);
 
-    g_sessSearchCtl = CreateWindowExW(0, L"EDIT", W(S_SESS_SEARCH).c_str(),
+    // Xftp 1:1 实测：会话搜索行是**纯白无边框**的一行，左上为空（没有
+    // 「搜索会话...」占位文字），只有行尾一个放大镜。中文界面下那行灰色
+    // 占位符在 Xftp 里根本不存在，是最扎眼的「不一样」。这里改为空文本。
+    g_sessSearchCtl = CreateWindowExW(0, L"EDIT", L"",
         WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0, 0, 0, 0, hwnd,
         (HMENU)ID_SESSION_SEARCH, GetModuleHandleW(nullptr), nullptr);
     SendMessageW(g_sessSearchCtl, WM_SETFONT, (WPARAM)UiFont(), TRUE);
@@ -132,6 +198,19 @@ static void buildLayout(HWND hwnd) {
         TVS_LINESATROOT | TVS_SHOWSELALWAYS, 0, 0, 0, 0, hwnd,
         (HMENU)ID_SESSION_LIST, GetModuleHandleW(nullptr), nullptr);
     SendMessageW(g_sess, WM_SETFONT, (WPARAM)UiFont(), TRUE);
+    // Xftp 会话树每个节点都有图标；之前没有 ImageList，iImage 全被忽略，
+    // 只剩光秃秃的文字和虚线，这是「空/山寨」观感的来源之一。
+    if (!g_sessImg) {
+        g_sessImg = ImageList_Create(DPI(16), DPI(16), ILC_COLOR32 | ILC_MASK, 2, 1);
+        SHFILEINFOW sfi{};
+        SHGetFileInfoW(L"", FILE_ATTRIBUTE_DIRECTORY, &sfi, sizeof(sfi),
+            SHGFI_ICON | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES);
+        ImageList_AddIcon(g_sessImg, sfi.hIcon); DestroyIcon(sfi.hIcon);   // 0: folder
+        SHGetFileInfoW(L"x.txt", FILE_ATTRIBUTE_NORMAL, &sfi, sizeof(sfi),
+            SHGFI_ICON | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES);
+        ImageList_AddIcon(g_sessImg, sfi.hIcon); DestroyIcon(sfi.hIcon);   // 1: session
+    }
+    TreeView_SetImageList(g_sess, g_sessImg, TVSIL_NORMAL);
 
     g_sessPropCtl = CreateWindowExW(WS_EX_STATICEDGE, WC_LISTVIEWW, nullptr,
         WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SHOWSELALWAYS | LVS_NOCOLUMNHEADER,
@@ -144,6 +223,8 @@ static void buildLayout(HWND hwnd) {
       pc.pszText = (LPWSTR)L""; pc.cx = g_colW[CLW_SESS][1]>0 ? g_colW[CLW_SESS][1] : DPI(130); ListView_InsertColumn(g_sessPropCtl, 1, &pc); }
 
     // L-06 address bars: path edit + [up][refresh] (+ browse / history).
+    // Xftp：地址栏有一条贯穿的浅灰底色带（主窗口绘制，见 WndProcInner 的
+    // WM_ERASEBKGND 填充 g_addrBandRect），与上方标签行、下方白色表头区分。
     g_locPath = CreateWindowExW(0, L"EDIT", utf8ToWide(g_localDir).c_str(),
         WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0, 0, 0, 0, hwnd,
         (HMENU)ID_LOCAL_PATH, GetModuleHandleW(nullptr), nullptr);
@@ -156,7 +237,16 @@ static void buildLayout(HWND hwnd) {
     }
     SetWindowLongPtrW(g_locUp, GWLP_ID, IDC_LOCUP);
     SetWindowLongPtrW(g_locRefresh, GWLP_ID, IDC_LOCREFRESH);
-    SetWindowLongPtrW(g_btnBrowse, GWLP_ID, IDC_BROWSE);
+    SetWindowLongPtrW(g_btnBrowse, GWLP_ID, IDC_LOCDROP);
+    // Xftp 前进/后退（本地）
+    for (HWND* p : {&g_locBackBtn, &g_locFwdBtn}) {
+        *p = CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+            0, 0, 0, 0, hwnd, (HMENU)0, GetModuleHandleW(nullptr), nullptr);
+        SendMessageW(*p, WM_SETFONT, (WPARAM)UiFont(), TRUE);
+        SetWindowSubclass(*p, AddrBtnProc, 1, 0);
+    }
+    SetWindowLongPtrW(g_locBackBtn, GWLP_ID, IDC_LOCBACK);
+    SetWindowLongPtrW(g_locFwdBtn, GWLP_ID, IDC_LOCFWD);
 
     g_remPath = CreateWindowExW(0, L"EDIT", L"/",
         WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0, 0, 0, 0, hwnd,
@@ -170,8 +260,19 @@ static void buildLayout(HWND hwnd) {
     }
     SetWindowLongPtrW(g_remUp, GWLP_ID, IDC_REMUP);
     SetWindowLongPtrW(g_remRefresh, GWLP_ID, IDC_REMREFRESH);
-    SetWindowLongPtrW(g_remHist, GWLP_ID, IDC_REMHIST);
+    SetWindowLongPtrW(g_remHist, GWLP_ID, IDC_REMDROP);
+    // Xftp 前进/后退（远程）
+    for (HWND* p : {&g_remBackBtn, &g_remFwdBtn}) {
+        *p = CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+            0, 0, 0, 0, hwnd, (HMENU)0, GetModuleHandleW(nullptr), nullptr);
+        SendMessageW(*p, WM_SETFONT, (WPARAM)UiFont(), TRUE);
+        SetWindowSubclass(*p, AddrBtnProc, 1, 0);
+    }
+    SetWindowLongPtrW(g_remBackBtn, GWLP_ID, IDC_REMBACK);
+    SetWindowLongPtrW(g_remFwdBtn, GWLP_ID, IDC_REMFWD);
 
+    // 回退 spec §2.7 的 16×DPI(20) 高 image list：高 DPI 下会拉高行高并与列头错位。
+    // 恢复 16×DPI(16)，REPORT 视图行高回到改动前的默认值。
     g_paneImg = ImageList_Create(DPI(16), DPI(16), ILC_COLOR32 | ILC_MASK, 4, 1);
     { SHFILEINFOW sfi{};
       SHGetFileInfoW(L"", FILE_ATTRIBUTE_DIRECTORY, &sfi, sizeof(sfi),
@@ -202,11 +303,11 @@ static void buildLayout(HWND hwnd) {
     ListView_SetExtendedListViewStyle(g_locList, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
     ListView_SetImageList(g_locList, g_paneImg, LVSIL_SMALL);
     SetWindowSubclass(g_locList, ListEdgeProc, 1, 0);
-    // Xftp 6.2: 列头高度 14px（默认约 20px）。header 高度由其字体决定，
-    // 设置紧凑字体使表头变矮到约 14px，列头文字仍清晰。
+    // 行高 20px（Xftp 实测，spec §2.7）：REPORT 视图行高随 small image list 高度走，
+    // g_paneImg 已建为 DPI(16) 高（见下），此处无需额外调用。
+    // Xftp 表头字体：Microsoft YaHei 12px em（与标签栏同一字体）。
     { HWND hdr=ListView_GetHeader(g_locList);
-      if(hdr){ HFONT hf=CreateFontW(-DPI(12),0,0,0,FW_NORMAL,0,0,0,DEFAULT_CHARSET,
-          0,0,CLEARTYPE_QUALITY,0,L"Segoe UI"); SendMessageW(hdr,WM_SETFONT,(WPARAM)hf,TRUE); } }
+      if(hdr) SendMessageW(hdr,WM_SETFONT,(WPARAM)TabFont(),TRUE); }
     g_colWList[CLW_LOC]=g_locList;
     LVCOLUMNW c{}; c.mask = LVCF_TEXT | LVCF_WIDTH;
     const int defW[4] = {DPI(200), DPI(90), DPI(62), DPI(188)};
@@ -224,10 +325,9 @@ static void buildLayout(HWND hwnd) {
     ListView_SetExtendedListViewStyle(g_remList, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
     ListView_SetImageList(g_remList, g_paneImg, LVSIL_SMALL);
     SetWindowSubclass(g_remList, ListEdgeProc, 1, 0);
-    // Xftp 6.2: 列头高度 14px。
+    // 远程表头同本地：Microsoft YaHei 12px em。
     { HWND hdr=ListView_GetHeader(g_remList);
-      if(hdr){ HFONT hf=CreateFontW(-DPI(12),0,0,0,FW_NORMAL,0,0,0,DEFAULT_CHARSET,
-          0,0,CLEARTYPE_QUALITY,0,L"Segoe UI"); SendMessageW(hdr,WM_SETFONT,(WPARAM)hf,TRUE); } }
+      if(hdr) SendMessageW(hdr,WM_SETFONT,(WPARAM)TabFont(),TRUE); }
     g_colWList[CLW_REM]=g_remList;
     // 远程面板 6 列（Xftp 8 对齐）：名称/大小/类型/修改时间/属性/所有者,权限
     // 创建列时直接写入本地化列名（与队列面板一致），不依赖后续 RefreshAllHeaders。
@@ -245,28 +345,42 @@ static void buildLayout(HWND hwnd) {
         (HMENU)ID_BOTTOM_TAB, GetModuleHandleW(nullptr), nullptr);
     SendMessageW(g_botTab, WM_SETFONT, (WPARAM)UiFont(), TRUE);
     SetWindowSubclass(g_botTab, TabSubProc, 1, 0);
+    { // 1px 分隔线：原生 TabControl 会盖掉父窗口绘制，必须用独立子窗口压在上面。
+      WNDCLASSW lc{}; lc.lpfnWndProc=QueueLineProc; lc.hInstance=GetModuleHandleW(nullptr);
+      lc.hCursor=LoadCursor(nullptr,IDC_ARROW); lc.hbrBackground=nullptr;
+      lc.lpszClassName=L"CraftQueueLine";
+      if(!GetClassInfoW(lc.hInstance,lc.lpszClassName,&lc)) RegisterClassW(&lc);
+      g_queueTopLine=CreateWindowExW(0,lc.lpszClassName,L"",WS_CHILD|WS_VISIBLE,
+          0,0,0,0,hwnd,nullptr,lc.hInstance,nullptr); }
     { TCITEMW ti{}; ti.mask = TCIF_TEXT;
       std::wstring t0 = W(S_TAB_TRANSFER), t1 = W(S_TAB_LOG);
       ti.pszText = (LPWSTR)t0.c_str(); SendMessageW(g_botTab, TCM_INSERTITEMW, 0, (LPARAM)&ti);
       ti.pszText = (LPWSTR)t1.c_str(); SendMessageW(g_botTab, TCM_INSERTITEMW, 1, (LPARAM)&ti);
       SendMessageW(g_botTab, TCM_SETCURSEL, 0, 0); g_botPage = 0; }
 
-    g_queue = CreateWindowExW(0, WC_LISTVIEWW, nullptr, WS_CHILD | LVS_REPORT,
+    // LVS_NOCOLUMNHEADER：Xftp 队列列头是自绘色带，原生白表头必须彻底不创建。
+    g_queue = CreateWindowExW(0, WC_LISTVIEWW, nullptr, WS_CHILD | LVS_REPORT | LVS_NOCOLUMNHEADER,
         0, 0, 0, 0, g_botTab, (HMENU)ID_QUEUE_LIST, GetModuleHandleW(nullptr), nullptr);
     ListView_SetExtendedListViewStyle(g_queue, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
     g_colWList[CLW_QUEUE]=g_queue;
-    // §6.2：队列 10 列，顺序固定。名称/状态/进度/大小/本地路径/<-->（方向）/
-    // 远程路径/速度/估计剩余.../经过时间。方向列在本地与远程路径之间。
-    { const int qw[QCOL_COUNT] = {DPI(150), DPI(70), DPI(90), DPI(70), DPI(130),
-                                  DPI(56), DPI(130), DPI(70), DPI(90), DPI(86)};
+    // 队列 7 列，按 Xftp 8 原图：名称/状态/进度/大小/本地路径/<-->（方向）/远程路径。
+    // 之前按旧文档加了 速度/估计剩余/经过时间 三列，原图根本没有，已删。
+    { const int qw[QCOL_COUNT] = {DPI(180), DPI(75), DPI(90), DPI(75), DPI(150),
+                                  DPI(56), DPI(150)};
       const int qk[QCOL_COUNT] = {S_Q_FILE, S_Q_STATUS, S_Q_PROGRESS, S_Q_SIZE,
-                                  S_Q_LOCALPATH, S_Q_DIR, S_Q_REMOTEPATH,
-                                  S_Q_SPEED, S_Q_ETAREMAIN, S_Q_ELAPSED};
+                                  S_Q_LOCALPATH, S_Q_DIR, S_Q_REMOTEPATH};
       for (int i = 0; i < QCOL_COUNT; ++i) {
           std::wstring h = W(qk[i]);
           c.pszText = (LPWSTR)h.c_str(); c.cx = g_colW[CLW_QUEUE][i]>0 ? g_colW[CLW_QUEUE][i] : qw[i]; ListView_InsertColumn(g_queue, i, &c);
       }
-      colEnableReorder(g_queue,CLW_QUEUE); }
+      colEnableReorder(g_queue,CLW_QUEUE);
+      // Xftp 队列列头：24px、#E5E8EF 底、#D3DCE6 底边框、12px 文字。
+      // 系统 ListView 表头是白色且高度受主题控制，这里隐藏它，改用自绘带。
+      HWND qhdr=ListView_GetHeader(g_queue);
+      if(qhdr) ShowWindow(qhdr,SW_HIDE);
+      g_qHeader = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_OWNERDRAW,
+          0, 0, 0, 0, g_botTab, (HMENU)(ID_QUEUE_LIST+1), GetModuleHandleW(nullptr), nullptr);
+    }
 
     // G-06: log page is a RichEdit (RICHEDIT50W / MSFTEDIT_CLASS) so lines can be
     // colour-coded by severity (INFO=black, WARN=amber, ERROR=red) and the page
@@ -283,8 +397,12 @@ static void buildLayout(HWND hwnd) {
     for (HWND x : {g_queue, g_locPath, g_remPath, g_sessPropCtl})
         SendMessageW(x, WM_SETFONT, (WPARAM)UiFont(), TRUE);
 
-    g_status = CreateWindowExW(0, STATUSCLASSNAMEW, nullptr, WS_CHILD | WS_VISIBLE | SBARS_SIZEGRIP,
+    // Xftp 状态栏无右下角尺寸手柄（spec §2.10），去掉 SBARS_SIZEGRIP。
+    g_status = CreateWindowExW(0, STATUSCLASSNAMEW, nullptr, WS_CHILD | WS_VISIBLE,
         0, 0, 0, 0, hwnd, (HMENU)901, GetModuleHandleW(nullptr), nullptr);
+    // 状态栏底部连接色带（spec §2.10）：子类化，绘制完默认内容后在最底部铺一条
+    // 8px 实心色带——已连接 #037376、未连接 #8B8B8B。
+    if (g_status) SetWindowSubclass(g_status, StatusBandProc, 1, 0);
     { int parts[3] = {0, 0, 0}; SendMessageW(g_status, SB_SETPARTS, 3, (LPARAM)parts); }
 
     // Quick-connect bar (host / user / pass / protocol / Connect)
@@ -293,11 +411,11 @@ static void buildLayout(HWND hwnd) {
     g_qcDefSess = CreateWindowExW(0, L"COMBOBOX", L"",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
         0, 0, 0, 0, hwnd, (HMENU)IDC_QC_DEFSESS, GetModuleHandleW(nullptr), nullptr);
-    g_qcHost = CreateWindowExW(0, L"EDIT", W(S_QC_HOST).c_str(),
+    g_qcHost = CreateWindowExW(0, L"EDIT", L"",
         WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0, 0, 0, 0, hwnd, (HMENU)IDC_QC_HOST, GetModuleHandleW(nullptr), nullptr);
-    g_qcUser = CreateWindowExW(0, L"EDIT", W(S_QC_USER).c_str(),
+    g_qcUser = CreateWindowExW(0, L"EDIT", L"",
         WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0, 0, 0, 0, hwnd, (HMENU)IDC_QC_USER, GetModuleHandleW(nullptr), nullptr);
-    g_qcPass = CreateWindowExW(0, L"EDIT", W(S_QC_PASS).c_str(),
+    g_qcPass = CreateWindowExW(0, L"EDIT", L"",
         WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0, 0, 0, 0, hwnd, (HMENU)IDC_QC_PASS, GetModuleHandleW(nullptr), nullptr);
     g_qcProto = CreateWindowExW(0, L"COMBOBOX", L"",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST, 0, 0, 0, 0, hwnd, (HMENU)IDC_QC_PROTO, GetModuleHandleW(nullptr), nullptr);
@@ -310,6 +428,13 @@ static void buildLayout(HWND hwnd) {
     for (HWND e : {g_qcHost, g_qcUser, g_qcPass}) SetWindowSubclass(e, FlatEditProc, 1, 0);
     for (HWND e : {g_qcHost, g_qcUser, g_qcPass, g_qcProto, g_qcBtn, g_qcDefSess})
         SendMessageW(e, WM_SETFONT, (WPARAM)UiFont(), TRUE);
+    // Xftp 1:1：快速连接框白底从 x=22 起，文字 x=30 → 内边距 8px。
+    // 同时解除 IME 关联：这三个框只输入主机名/账号/密码（ASCII），若中文
+    // 输入法激活，Backspace/Delete 会先被 IME 组合吞掉，表现为「删除键没用」。
+    for (HWND e : {g_qcHost, g_qcUser, g_qcPass}){
+        SendMessageW(e, EM_SETMARGINS, EC_LEFTMARGIN, MAKELPARAM(DPI(8), 0));
+        ImmAssociateContext(e, nullptr);
+    }
 }
 
 // S-07: fill the quick-connect bar from a saved session (link-bar one click).
@@ -356,7 +481,8 @@ static void AutoFitNameColumn(HWND lv, int paneW) {
     if (usable < DPI(120)) usable = DPI(120);
     bool remote = (lv == g_remList);
     // 各固定列的内容驱动宽度（96dpi 基准）
-    int wFixed[5] = { DPI(74), DPI(50), DPI(126), DPI(90), DPI(130) }; // size/type/time/attrs/owner
+    // 类型列 62px 才能完整显示「快捷方式」/「文件夹」，之前 50px 被截成「文件...」。
+    int wFixed[5] = { DPI(70), DPI(62), DPI(114), DPI(90), DPI(120) }; // size/type/time/attrs/owner
     int ncols     = remote ? 6 : 4;          // 固定列数（含名称共 ncols+? 用下式表达）
     int nFixed    = remote ? 5 : 3;          // 除名称外的固定列数
     int fixed = 0;
@@ -387,68 +513,100 @@ static void AutoFitNameColumn(HWND lv, int paneW) {
 static void doLayout(HWND hwnd) {
     RECT rc; GetClientRect(hwnd, &rc);
     int W = rc.right, Hc = rc.bottom;
-    // XFTP_UI_ACCEPTANCE_SPEC §1.2：所有尺寸按「窗口高度 H / 宽度 W」百分比给出，
-    // 不用绝对像素。验收基线是整个窗口截图（含标题栏+菜单栏），所以这里把窗口级
-    // 百分比精确映射到客户区坐标：客户区起点相对窗口顶部偏移 offTop（标题栏+菜单栏）。
-    RECT rw; GetWindowRect(hwnd, &rw);
-    POINT co{0, 0}; MapWindowPoints(hwnd, nullptr, &co, 1);   // 客户区(0,0) 的屏幕坐标
-    int Hwin = rw.bottom - rw.top;
-    int offTop = co.y - rw.top;                                // 标题栏+菜单栏占用高度
-    if (Hwin <= 0) Hwin = Hc + offTop;
-    auto wy = [&](double pct) { return (int)(pct / 100.0 * Hwin) - offTop; };
+    // 顶部各带是 Xftp 8 的**固定像素高度**，不随窗口高度缩放。
+    // 旧实现按窗口高度百分比 wy(6.5)/wy(9)... 定位：在 979px 高窗口恰好对上，
+    // 但窗口变成 802px 时 wy(6.5) 算出负值，工具栏/快速连接/提示条/标签行
+    // 全部互相叠压（用户并排截图里可见文字重叠）。改为从客户区顶部累加。
+    // 严格按 XFTP_UI_STYLE_SPEC_20261206.md §1.3 的 1400×900 @96dpi 纵向地图：
+    // 客户区自菜单栏下沿起算（窗口坐标 y=51），各带依次
+    // 工具栏39 / 快速连接27 / 提示条29 / 过渡1 / 标签行26+蓝线4 /
+    // 过渡8 / 地址栏26 / 列头18 / 列表 / 队列 / 状态栏23 / 连接色带8。
+    // 本机 GetDpiForSystem()=96，g_dpiScale=1，DPI() 即 1:1。
     const int pad = DPI(6);
-    // 顶部各区（窗口百分比，见 §1.2）：工具栏 6.5-9，快速连接 9-12，提示条 12-15，
-    // 面板/标签行起点 15，底部队列起点 63.5，状态栏 96.5-100。会话栏宽 0-14.5%W。
-    int tbY = wy(6.5),  tbH  = wy(9.0)  - tbY;
-    int qcY = wy(9.0),  qcH = wy(12.0) - qcY;
-    int hintY = wy(12.0), hintH = wy(15.0) - hintY;
-    int topY = wy(15.0);              // 标签行 / Session Manager 标题行
-    int qyT = wy(63.5);               // 底部队列起点
-    int statH = Hc - wy(96.5);        // 状态栏高度（客户区底部一段）
-    if (tbH < DPI(18)) tbH = DPI(18);
-    if (qcH < DPI(20)) qcH = DPI(20);
-    if (hintH < DPI(18)) hintH = DPI(18);
-    if (statH < DPI(18)) statH = DPI(18);
-    const int tabRowH = DPI(24);      // 标签行行高（Session Manager + 标签 + 蓝线）
-    const int pathH = DPI(20);        // 地址栏行高
+    int tbY = 0,               tbH   = DPI(39);
+    int qcY = tbY + tbH,       qcH   = DPI(27);
+    int hintY = qcY + qcH,     hintH = DPI(29);
+    int topY = hintY + hintH + DPI(1);   // 标签行 / Session Manager
+    // 标签行实测总高 38px：标签本体 34 + 底部 4px 横线（spec §1.3）。
+    const int tabRowH = DPI(34);
+    const int tabRuleH = DPI(4);
+    const int sessSearchH = DPI(24);
+    const int pathH   = DPI(20);   // 路径框 20px，外层地址带 26px
+    // 标签行 + 横线 + 地址带(26) = 文件列头起点（目标窗口 y=211）
+    int listTop = topY + tabRowH + tabRuleH + DPI(26);
+    // 状态栏视觉高度 23px + 底部 8px 连接色带；客户区已由 WM_NCCALCSIZE
+    // 扩展到窗口底，因此这里用 31px 才能保持状态栏上沿仍在 Xftp 的 y869。
+    int statH = DPI(31);
+    // 底部队列：标签条32 + 列头24 + 列表。
+    // 客户区扩展到窗口底后 Hc 多 8px，系数相应回退，保持队列上沿 y592。
+    int queueH = (int)(0.305 * Hc);
+    if (queueH < DPI(120)) queueH = DPI(120);
+    int qyT = Hc - statH - queueH - pad;
+    if (qyT < listTop + DPI(90)) qyT = listTop + DPI(90);
     if (g_status) SendMessageW(g_status, SB_SETMINHEIGHT, statH, 0);
 
     if (g_toolbar) { MoveWindow(g_toolbar, 0, tbY, W, tbH, TRUE); tbLayout(W); }
 
-    // §5 快速连接栏：只有 3 个输入框（主机 / 用户名 / 密码），无下拉、无按钮。
-    // g_qcDefSess / g_qcProto / g_qcBtn 代码保留但不再显示。
-    { int inner = W - pad * 2; int bw = inner / 3;
-      int x = pad;
-      if (g_qcHost) { MoveWindow(g_qcHost, x, qcY + 1, bw - DPI(6), qcH - 2, TRUE); x += bw; }
-      if (g_qcUser) { MoveWindow(g_qcUser, x, qcY + 1, bw - DPI(6), qcH - 2, TRUE); x += bw; }
-      if (g_qcPass) { MoveWindow(g_qcPass, x, qcY + 1, bw - DPI(6), qcH - 2, TRUE); }
-      for (HWND h : {g_qcDefSess, g_qcProto, g_qcBtn}) if (h) MoveWindow(h, 0, 0, 0, 0, FALSE); }
+    // §5 快速连接栏：3 个输入框（主机 / 用户名 / 密码）+ 密码框后的「连接」按钮。
+    // 主机名框占大头（约 70%），用户名/密码各约 15%，字段间 2px 间隙、
+    // 均无外框（纯白底）。右侧留出按钮宽度，密码框相应收窄。
+    // g_qcDefSess / g_qcProto 代码保留但不再显示。
+    // Xftp 1:1：三框白底 x=22..978 / 981..1185 / 1188..1388。
+    // 左边留 22px（锁图标占 x14..21）；按钮在密码框右侧。
+    // 注意 qcPad 是客户区坐标；客户区左缘在窗口 x=8，所以 14 → 窗口 x=22。
+    { int qcPad = DPI(14), qcRight = DPI(12);
+      int btnW = DPI(64), btnGap = DPI(4);       // 连接按钮宽度 + 与密码框间隙
+      int inner = W - qcPad - qcRight - btnW - btnGap;
+      int gap = DPI(2);
+      // 用户名/密码按 Xftp 比例（各约 15%），但给最小值，窄窗口下不会压到只剩几个字符。
+      int uw = inner * 15 / 100; if (uw < DPI(80)) uw = DPI(80);
+      int pw = uw;
+      if (uw + pw + gap * 2 >= inner) { uw = pw = (inner - gap * 2) / 2; }
+      int hw = inner - uw - pw - gap * 2; if (hw < DPI(80)) hw = DPI(80);
+      int x = qcPad;
+      // Xftp 快速连接框：无外框、占满整条 27px 高度（spec §2.3）。
+      if (g_qcHost) { MoveWindow(g_qcHost, x, qcY, hw, qcH, TRUE); x += hw + gap; }
+      if (g_qcUser) { MoveWindow(g_qcUser, x, qcY, uw, qcH, TRUE); x += uw + gap; }
+      if (g_qcPass) { MoveWindow(g_qcPass, x, qcY, pw, qcH, TRUE); x += pw + btnGap; }
+      if (g_qcBtn) { MoveWindow(g_qcBtn, x, qcY, btnW, qcH, TRUE); ShowWindow(g_qcBtn, SW_SHOW); }
+      for (HWND h : {g_qcDefSess, g_qcProto}) if (h) MoveWindow(h, 0, 0, 0, 0, FALSE); }
 
     if (g_hintBar) MoveWindow(g_hintBar, pad, hintY, W - pad * 2, hintH, TRUE);
 
-    // §2 标签行：Session Manager 标题占左 14.5%W，标签栏从 14.5%W 到窗口右，同一行。
-    int sessW = g_showSess ? (int)(0.145 * W) : 0;
-    int listTop = topY + tabRowH + pathH;
+    // §2 标签行：Session Manager 标题占左侧会话栏，标签栏从会话栏右边到窗口右，同一行。
+    // Xftp 实测会话栏宽 225px（spec §1.4）；窄窗口才按比例收敛，避免面板被挤没。
+    int sessW = g_showSess ? DPI(225) : 0;
+    if (g_showSess) {
+        int capW = (int)(0.42 * W);
+        if (sessW > capW) sessW = capW;
+    }
+    // Xftp: 会话栏（树 + 底部属性表）贯穿到状态栏上沿；底部队列只在右侧
+    // 文件面板区域，不横跨会话栏。之前队列覆盖全宽，会话栏被拦腰截断，
+    // 这是第一眼「不像」的最大结构原因。
+    int sessBottom = Hc - statH;
     int listH = qyT - listTop - pad;
     if (listH < DPI(90)) listH = DPI(90);
     // §2.4/§1.2：tabBarLayout(hwnd, y, h, sx)——h=标签行高，sx=起始 x（14.5%W）。
-    if (g_tabBar) tabBarLayout(hwnd, topY, tabRowH, sessW);
+    // 标签栏控件比标题行多出 4px：Xftp 的贯穿蓝线画在标签栏最下沿，
+    // 正好压住标题行与下方白底搜索行之间的接缝。
+    if (g_tabBar) tabBarLayout(hwnd, topY, tabRowH + tabRuleH, sessW);
 
     if (g_showSess) {
-        // §2/§3：标题行 -> 搜索框 -> 会话树 -> 属性表（8 行，贴会话栏底部）。
+        // §2/§3：标题行 -> 搜索行 -> 会话树 -> 属性表（8 行，贴会话栏底部）。
         MoveWindow(g_sessTitle, pad, topY, sessW - DPI(4), tabRowH, TRUE);
         int magW = DPI(18);
         int searchW = sessW - DPI(4) - magW;
-        MoveWindow(g_sessSearchCtl, pad, topY + tabRowH, searchW, pathH, TRUE);
-        MoveWindow(g_sessMag, pad + searchW + DPI(2), topY + tabRowH, magW, pathH, TRUE);
+        // 搜索行高 24px（Xftp 实测），之前复用地址栏的 20px 显得扁。
+        MoveWindow(g_sessSearchCtl, pad, topY + tabRowH, searchW, sessSearchH, TRUE);
+        MoveWindow(g_sessMag, pad + searchW + DPI(2), topY + tabRowH, magW, sessSearchH, TRUE);
         // 属性表固定 8 行（§3.1）：行高 + 表头 + 边框，贴会话栏底部。
         int propH = DPI(19) * 8 + DPI(22) + DPI(6);
         int treeTop = listTop;
-        int treeH = qyT - treeTop - propH - DPI(4);
+        int treeH = sessBottom - treeTop - propH - DPI(4);
         if (treeH < DPI(60)) treeH = DPI(60);
         MoveWindow(g_sess, pad, treeTop, sessW - DPI(4), treeH, TRUE);
         int propY = treeTop + treeH + DPI(2);
-        int pH = qyT - propY - DPI(2); if (pH < DPI(60)) pH = DPI(60);
+        int pH = sessBottom - propY - DPI(2); if (pH < DPI(60)) pH = DPI(60);
         MoveWindow(g_sessPropCtl, pad, propY, sessW - DPI(4), pH, TRUE);
         // Columns must fit the client area INCLUDING the vertical scrollbar,
         // otherwise the table shows a horizontal scrollbar (seen in QA).
@@ -457,7 +615,7 @@ static void doLayout(HWND hwnd) {
           if (w < DPI(80)) w = DPI(80);
           // §3.1：8 行属性表，键列紧凑（48px），值列吸收剩余宽度，避免「127.0.0.1」被截断。
           // 键列固定 50px 可容三字字段名（子项目/用户名），仅当会话栏极窄时减半。
-          int keyW = DPI(50); if (keyW > w / 2) keyW = w / 2;
+          int keyW = DPI(44); if (keyW > w / 2) keyW = w / 2;
           LVCOLUMNW pc{}; pc.mask = LVCF_WIDTH;
           pc.cx = keyW; ListView_SetColumn(g_sessPropCtl, 0, &pc);
           pc.cx = w - keyW; ListView_SetColumn(g_sessPropCtl, 1, &pc); }
@@ -472,14 +630,23 @@ static void doLayout(HWND hwnd) {
 
     int x0 = pad + sessW;
     int paneW = (W - x0 - pad * 3) / 2;
-    int bxW = DPI(20);
-    // Local pane（地址栏在标签行下一行 = listTop - pathH）
-    int addrY = listTop - pathH;
+    int bxW = DPI(18);   // Xftp 地址栏工具按钮 18×18（spec §2.6）
+    // 标签栏蓝线/灰线分界：本地面板右边缘（会话栏 + 本地面板宽）。
+    g_tabRuleSplit = x0 + paneW + pad / 2;
+    // Local pane：地址带 26px，路径框 20px 居中（上下各 3px）。
+    const int addrPadY = DPI(3);
+    const int bandH = pathH + addrPadY * 2;
+    int bandY = listTop - bandH;
     int lx = x0;
-    int pathW = paneW - bxW * 3 - DPI(4);
+    int addrY = bandY + addrPadY;
+    int bx = lx + DPI(2);   // 左侧 2px padding
+    // Xftp 地址栏顺序：后退 → 前进 → 路径框 → 向上一层 → 刷新 → 下拉
+    MoveWindow(g_locBackBtn, bx, addrY, bxW, pathH, TRUE); bx += bxW;
+    MoveWindow(g_locFwdBtn, bx, addrY, bxW, pathH, TRUE); bx += bxW;
+    int pathW = paneW - bxW * 5 - DPI(6) - DPI(4);   // 减去左右 padding
     if (pathW < DPI(60)) pathW = DPI(60);
-    MoveWindow(g_locPath, lx, addrY, pathW, pathH, TRUE);
-    int bx = lx + pathW + DPI(2);
+    MoveWindow(g_locPath, bx, addrY, pathW, pathH, TRUE); bx += pathW + DPI(2);
+    // 向上一层、刷新，下拉在最右（Xftp：下拉与输入框等宽，位于最右）
     MoveWindow(g_locUp, bx, addrY, bxW, pathH, TRUE); bx += bxW;
     MoveWindow(g_locRefresh, bx, addrY, bxW, pathH, TRUE); bx += bxW;
     MoveWindow(g_btnBrowse, bx, addrY, bxW, pathH, TRUE);
@@ -487,28 +654,61 @@ static void doLayout(HWND hwnd) {
     // Remote pane
     int rx = lx + paneW + pad;
     int rw2 = W - rx - pad;
-    pathW = rw2 - bxW * 3 - DPI(4); if (pathW < DPI(60)) pathW = DPI(60);
-    MoveWindow(g_remPath, rx, addrY, pathW, pathH, TRUE);
-    bx = rx + pathW + DPI(2);
-    MoveWindow(g_remUp, bx, addrY, bxW, pathH, TRUE); bx += bxW;
-    MoveWindow(g_remRefresh, bx, addrY, bxW, pathH, TRUE); bx += bxW;
-    MoveWindow(g_remHist, bx, addrY, bxW, pathH, TRUE);
+    int bx2 = rx;
+    bx2 = rx + DPI(2);
+    MoveWindow(g_remBackBtn, bx2, addrY, bxW, pathH, TRUE); bx2 += bxW;
+    MoveWindow(g_remFwdBtn, bx2, addrY, bxW, pathH, TRUE); bx2 += bxW;
+    pathW = rw2 - bxW * 5 - DPI(6) - DPI(4); if (pathW < DPI(60)) pathW = DPI(60);
+    MoveWindow(g_remPath, bx2, addrY, pathW, pathH, TRUE); bx2 += pathW + DPI(2);
+    MoveWindow(g_remHist, bx2, addrY, bxW, pathH, TRUE); bx2 += bxW;
+    MoveWindow(g_remUp, bx2, addrY, bxW, pathH, TRUE); bx2 += bxW;
+    MoveWindow(g_remRefresh, bx2, addrY, bxW, pathH, TRUE);
     MoveWindow(g_remList, rx, listTop, rw2, listH, TRUE);
 
-    // §6 底部队列：起点 63.5%H，到状态栏上沿（约 33%H）。
-    int botH = (g_showBottom ? (Hc - statH - qyT - pad) : 0);
+    // 记录地址栏底色带矩形（本地+远程整体一条），供主窗口 WM_ERASEBKGND 填色
+    g_addrBandRect = { lx, bandY, rx + rw2, bandY + bandH };
+    // 快速连接栏底色带（spec §2.3）：整条 #FFFFFF，横贯全宽。
+    g_qcBandRect = { 0, qcY, W, qcY + qcH };
+    // 布局前主窗口的 WM_ERASEBKGND 可能已按旧的空矩形绘制过背景，这里让父窗口
+    // 重绘一次背景，地址栏底色带才能显示出来。
+    InvalidateRect(hwnd, &g_addrBandRect, TRUE);
+    InvalidateRect(hwnd, &g_qcBandRect, TRUE);
+
+    // §6 底部队列：只占右侧面板区域，高度由上方 queueH 推导。
+    // 原生 TabControl 的 client origin 比 MoveWindow 的 y 低 6px；
+    // 控件上移 6px，自绘分隔线才能落在 Xftp 的 y592，而列头不动。
+    int botY = qyT - DPI(13);
+    int botH = (g_showBottom ? (Hc - statH - botY - pad) : 0);
     if (g_showBottom) {
         if (botH < DPI(80)) botH = DPI(80);
-        MoveWindow(g_botTab, pad, qyT, W - pad * 2, botH, TRUE);
+        // 队列只占右侧面板区域，左侧会话栏继续延伸到状态栏。
+        int qx = pad + sessW;
+        int qw = W - qx - pad;
+        MoveWindow(g_botTab, qx, botY, qw, botH, TRUE);
+        // Xftp 参考图：文件列表与「传输/日志」标签条之间没有贯穿横线。
+        // 之前这里放一条 1px #A0A6AA 独立线，缩放后 botY 与 TabControl 内部
+        // 原点偏移不一致，线会压到标签文字上（用户截图确认）。标签自带上边框，
+        // 不需要这条线，直接隐藏。
+        if(g_queueTopLine) ShowWindow(g_queueTopLine, SW_HIDE);
         RECT tr; GetClientRect(g_botTab, &tr);
-        int iy = DPI(24), ih = tr.bottom - DPI(24); if (ih < 1) ih = 1;
-        MoveWindow(g_queue, 2, iy, tr.right - 4, ih, TRUE);
-        MoveWindow(g_log, 2, iy, tr.right - 4, ih, TRUE);
+        // Xftp 底部标签条 32px + 自绘列头 24px（spec §1.3 y593..648）。
+        // 原生 TabControl 客户区相对 MoveWindow 上沿有约 6px 内边距，
+        // 因此列头偏移用 26px 才能让色带落在 Xftp 的 y625。
+        // Xftp 实测列头：#E5E8EF y625..647（23px）+ #D3DCE6 下边线 y648。
+        int iy = DPI(34), qh = DPI(23), ih = tr.bottom - iy - qh; if (ih < 1) ih = 1;
+        if (g_qHeader) {
+            ShowWindow(g_qHeader, g_botPage==0 ? SW_SHOW : SW_HIDE);
+            MoveWindow(g_qHeader, 2, iy, tr.right - 4, qh, TRUE);
+        }
+        MoveWindow(g_queue, 2, iy + qh, tr.right - 4, ih, TRUE);
+        MoveWindow(g_log, 2, iy, tr.right - 4, tr.bottom-iy, TRUE);
         ShowWindow(g_queue, g_botPage == 0 ? SW_SHOW : SW_HIDE);
         ShowWindow(g_log, g_botPage == 1 ? SW_SHOW : SW_HIDE);
         ShowWindow(g_botTab, SW_SHOW);
     } else {
         ShowWindow(g_botTab, SW_HIDE); ShowWindow(g_queue, SW_HIDE); ShowWindow(g_log, SW_HIDE);
+        if (g_queueTopLine) ShowWindow(g_queueTopLine, SW_HIDE);
+        if (g_qHeader) ShowWindow(g_qHeader, SW_HIDE);
     }
 
     if (g_status) {
@@ -521,6 +721,7 @@ static void doLayout(HWND hwnd) {
     }
     AutoFitNameColumn(g_locList, paneW);
     AutoFitNameColumn(g_remList, rw2);
+    // 队列上沿分隔线已按 Xftp 参考去掉（标签自带上边框），不再置顶刷新。
     InvalidateRect(hwnd, nullptr, TRUE);
     UpdateWindow(hwnd);
 }

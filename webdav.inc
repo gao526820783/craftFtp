@@ -94,12 +94,24 @@ struct Webdav {
             if(WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE|WINHTTP_QUERY_FLAG_NUMBER,
                                    WINHTTP_HEADER_NAME_BY_INDEX, &sz, &szl, WINHTTP_NO_HEADER_INDEX))
                 status=sz;
+            // P1: read the WHOLE body. WinHttp delivers data in chunks, so a single
+            // read truncated large 207 Multi-Status replies (listings silently lost
+            // entries). Also cap the buffer so a hostile Content-Length cannot make
+            // us allocate gigabytes.
+            static const size_t kMaxResp = 64u * 1024u * 1024u;
             DWORD avail=0;
-            if(WinHttpQueryDataAvailable(req, &avail) && avail>0){
-                respData.resize(avail);
+            while(WinHttpQueryDataAvailable(req,&avail) && avail>0){
+                if(respData.size()>=kMaxResp) break;
+                size_t want=avail;
+                if(want>1024*1024) want=1024*1024;      // 1 MiB per read
+                if(respData.size()+want>kMaxResp) want=kMaxResp-respData.size();
+                size_t old=respData.size();
+                respData.resize(old+want);
                 DWORD got=0;
-                WinHttpReadData(req, &respData[0], avail, &got);
-                respData.resize(got);
+                if(!WinHttpReadData(req,&respData[old],(DWORD)want,&got) || got==0){
+                    respData.resize(old); break;
+                }
+                respData.resize(old+got);
             }
         } else {
             DWORD e=GetLastError();
@@ -193,6 +205,12 @@ struct Webdav {
             while(!name.empty()&&name.back()=='/') name.pop_back();
             { size_t sl=name.find_last_of('/'); if(sl!=std::string::npos) name=name.substr(sl+1); }
             if(name.empty()||name=="."||name=="..") continue;
+            // P0#5: WebDAV servers commonly emit both href and displayname; either
+            // may include backslashes or Windows-reserved characters (maliciously
+            // or from an SMB-backed store). Filter once so the local path we build
+            // from this segment can never escape g_localDir.
+            name = sanitizeFilename(name);
+            if(name.empty()||name==".") continue;
             FileInfo fi; fi.name=name; fi.size=size; fi.isDir=isDir;
             fi.parentPath=dir;
             out.push_back(fi);
@@ -226,12 +244,17 @@ struct Webdav {
         if(!fp){ why="cannot open "+lfile; WinHttpCloseHandle(req); return false; }
         unsigned long long done=0; DWORD t0=GetTickCount(), lastPost=0;
         char buf[65536];
+        bool cancelled=false, readErr=false;
+        LONG csnap = cancelSnapshot();   // P0: abort if the user disconnects mid-transfer
         for(;;){
+            if(cancelPending(csnap)){ cancelled=true; break; }
             DWORD avail=0;
-            if(!WinHttpQueryDataAvailable(req,&avail)||avail==0) break;
+            if(!WinHttpQueryDataAvailable(req,&avail)){ readErr=true; break; }
+            if(avail==0) break;                        // clean end of body
             DWORD toRead=(avail>sizeof(buf))?(DWORD)sizeof(buf):avail;
             DWORD got=0;
-            if(!WinHttpReadData(req, buf, toRead, &got)||got==0) break;
+            if(!WinHttpReadData(req, buf, toRead, &got)){ readErr=true; break; }
+            if(got==0) break;
             fwrite(buf,1,got,fp);
             done+=got;
             DWORD now=GetTickCount();
@@ -243,6 +266,15 @@ struct Webdav {
         }
         fclose(fp);
         WinHttpCloseHandle(req);
+        if(cancelled){ why="cancelled"; postLog(hwnd,"Download cancelled: "+name); return false; }
+        // P1: a broken read used to fall through and be reported as success,
+        // leaving a truncated file on disk. Treat a read error or a short body
+        // (when the expected size is known) as a failure.
+        if(readErr || (knownSize && done<knownSize)){
+            why="incomplete download";
+            postLog(hwnd,"Download incomplete: "+name+" ("+fmtSize(done)+")");
+            return false;
+        }
         postLog(hwnd,"Downloaded "+name+" ("+fmtSize(done)+")");
         return true;
     }
@@ -263,10 +295,13 @@ struct Webdav {
         std::wstring wa=utf8ToWide(auth);
         BOOL ok=WinHttpSendRequest(req, wa.c_str(), (DWORD)auth.size(),
                         WINHTTP_NO_REQUEST_DATA, 0, (DWORD)fsz, 0);
+        bool cancelled=false;
         if(ok){
             unsigned long long sent=0; char buf[65536]; size_t n;
             DWORD t0=GetTickCount(), lastPost=0;
+            LONG csnap = cancelSnapshot();   // P0: abort if the user disconnects mid-transfer
             while((n=fread(buf,1,sizeof(buf),fp))>0){
+                if(cancelPending(csnap)){ cancelled=true; ok=FALSE; break; }
                 DWORD chunk=(DWORD)n, off=0;
                 while(off<chunk){
                     DWORD w=0;
@@ -292,6 +327,7 @@ struct Webdav {
                 status=sz;
         }
         WinHttpCloseHandle(req);
+        if(cancelled){ why="cancelled"; postLog(hwnd,"Upload cancelled: "+name); return false; }
         if(status!=200&&status!=201&&status!=204){ why="PUT "+std::to_string(status); return false; }
         postLog(hwnd,"Uploaded "+name+" ("+fmtSize((unsigned long long)fsz)+")");
         return true;

@@ -246,6 +246,7 @@ static INT_PTR CALLBACK sftpDlgProc(HWND dlg,UINT m,WPARAM wp,LPARAM){
         case WM_COMMAND:
             if(LOWORD(wp)==IDOK){
                 g_cfgCipher=(int)SendMessageA(GetDlgItem(dlg,3301),CB_GETCURSEL,0,0);
+                if(g_cfgCipher<0||g_cfgCipher>3) g_cfgCipher=0;   // P0: CB_GETCURSEL can return CB_ERR(-1)
                 g_cfgSftpCompress=IsDlgButtonChecked(dlg,3302)==BST_CHECKED?1:0;
                 g_cfgUseKey=IsDlgButtonChecked(dlg,3303)==BST_CHECKED?1:0;
                 wchar_t kb[1024]; GetDlgItemTextW(dlg,3304,kb,1024); g_cfgKeyPath=wideToUtf8(kb);

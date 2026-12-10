@@ -67,6 +67,9 @@ enum {
   IDC_TABBAR=3050,      // S-09 多标签栏
   IDC_BROWSE=3201,          // 本地路径栏"浏览"按钮（选目录）
   IDC_LOCUP=3210, IDC_LOCREFRESH, IDC_REMUP, IDC_REMREFRESH, IDC_REMHIST,
+  IDC_LOCDROP=3220, IDC_REMDROP,   // 路径栏下拉：本地=Explorer 快捷位置，远程=上级+同级
+  IDC_LOCBACK=3230, IDC_LOCFWD,    // 本地路径栏 前进/后退（Xftp 同款）
+  IDC_REMBACK, IDC_REMFWD,         // 远程路径栏 前进/后退
   IDM_UPLOAD=4001, IDM_DOWNLOAD, IDM_DELETE, IDM_RENAME, IDM_MKDIR, IDM_REFRESH,
   IDM_SETTINGS=4010, IDM_OPENLOCAL, IDM_BOOKMARK, IDM_EXIT=4020, IDM_ABOUT=4021,
   IDM_OPTIONS=4030, IDM_TRANSFER, IDM_SFTP, IDM_SOCKS, IDM_PREFERENCES,
@@ -263,10 +266,11 @@ static const int WM_APP_EXEC_CHUNK=WM_APP+16;  // G-03: exec worker -> UI "real-
 // G-06: log severity levels (colour-coded in the RichEdit log page).
 enum { LOG_INFO=0, LOG_WARN=1, LOG_ERROR=2 };
 
-// Transfer queue columns (10, matching Xftp's queue header set:
-// 名称/状态/进度/大小/本地路径/<-->/远程路径/速度/估计剩余.../经过时间).
+// Transfer queue columns. Xftp 8 实测（1100px 窗口 1:1 原图，队列区放大）：
+// 名称/状态/进度/大小/本地路径/<-->/远程路径，共 7 列，远程路径后就是空白，
+// 没有速度/估计剩余/经过时间。旧文档写的 10 列是错的，照图改为 7 列。
 enum { QCOL_NAME=0, QCOL_STATUS, QCOL_PROGRESS, QCOL_SIZE,
-       QCOL_LOCAL, QCOL_DIR, QCOL_REMOTE, QCOL_SPEED, QCOL_ETA, QCOL_ELAPSED, QCOL_COUNT };
+       QCOL_LOCAL, QCOL_DIR, QCOL_REMOTE, QCOL_COUNT };
 // Xftp 8 列结构对齐：FileInfo 增加 perms(权限串) / owner(所有者) 字段。
 // 本地面板不填这两项（保持空），远程面板在 SFTP/FTP 列表解析时填充。
 // Xftp 远程面板 6 列：名称 / 大小 / 类型 / 修改时间 / 属性 / 所有者,权限
@@ -276,6 +280,29 @@ struct FileInfo {
     std::string perms;   // 八进制/符号权限串，如 "644" 或 "drwxr-xr-x"
     std::string owner;   // 所有者:组，如 "0/0" 或 "test/test"
 };
+
+// ---- P0#5 远端文件名安全过滤 ----
+// Filter any byte that is not safe as a local Windows filename component:
+//   * path separators (\  /)          -> prevent directory traversal
+//   * Windows-reserved ( :  *  ?  "  <  >  |)
+//   * NUL, DEL, and control chars (< 0x20)
+// All are replaced with '_'. Trailing dots and spaces are stripped (Windows
+// explorer refuses to create such entries). The caller still drops "." / ".."
+// and empty entries; this function returns "_" for those as a final safety net.
+static std::string sanitizeFilename(const std::string& in){
+    std::string out; out.reserve(in.size());
+    for (unsigned char uc : in) {
+        if (uc == '\\' || uc == '/' || uc == ':' || uc == '*' || uc == '?' ||
+            uc == '"' || uc == '<' || uc == '>' || uc == '|' || uc < 0x20 || uc == 0x7F) {
+            out.push_back('_');
+        } else {
+            out.push_back((char)uc);
+        }
+    }
+    while (!out.empty() && (out.back() == '.' || out.back() == ' ')) out.pop_back();
+    if (out.empty() || out == "." || out == "..") out = "_";
+    return out;
+}
 
 // ---- S-09 多标签 / 标签组 ----
 // Each in-window tab owns an independent connection (Ftp/Sftp), its own remote
@@ -303,7 +330,7 @@ struct TabCtx {
     // connect time (session value wins, else the global default g_cfg*). Each
     // tab keeps its own so switching tabs cannot leak another tab's key/jump
     // host into the current connection.
-    std::string keyPath, certPath, pkcs11Path, jumpHost, jumpUser;
+    std::string keyPath, certPath, pkcs11Path, jumpHost, jumpUser, jumpPass;
     int useKey=0, usePkcs11=0, jumpPort=22;
     // B-11: per-tab SOCKS proxy snapshot (global default copied in at connect).
     int socksVer=0, socksPort=1080;
@@ -371,6 +398,10 @@ static int g_soundDone=0, g_soundError=1;
 static std::string g_editorPath;
 // L-09: 主题选择（0=浅色 1=深色）。自绘控件读取 ThemeCol() 取当前主题颜色。
 static int g_theme=0;
+// 拖拽改变窗口大小时，WM_SIZE 会每几像素来一次。doLayout() 里有大量
+// MoveWindow(...,TRUE)，逐条重绘子控件非常卡。拖动期间节流到 ~25fps，
+// 松手（WM_EXITSIZEMOVE）再做一次完整布局。
+static bool g_inResizeMove=false;
 // F-03: 图像缩略图预览。0=关闭 1=32px 2=48px。开启时图片文件在图标列显示
 // Shell 缩略图（IShellItemImageFactory），其余文件仍用类型小图标。
 static int g_thumbSize=0;
@@ -390,17 +421,29 @@ struct ThemePal {
     COLORREF tabText;     // 底部标签未选中文字
     COLORREF accent;      // 强调蓝
     COLORREF sep;         // 分隔线
+    COLORREF menuBg;      // 下拉菜单底色（本地下拉 owner-draw）
+    COLORREF addrBand;    // 地址栏底色带（Xftp：地址栏独立底色，与上下区分）
+    COLORREF listHover;   // 文件列表悬停行底色（Xftp 实测 #EBF4FE）
+    COLORREF hintBg;      // 提示条底色（Xftp #F0F0F0）
+    COLORREF statusBand;  // 状态栏连接色带（已连接 #037376）
+    COLORREF statusBandOff; // 状态栏连接色带（未连接 #8B8B8B）
+    COLORREF qHeader;     // 队列列头底色（Xftp #E5E8EF）
+    COLORREF qHeaderLine; // 队列列头底边框（Xftp #D3DCE6）
 };
 static const ThemePal kThemeLight = {
     RGB(240,240,240), RGB(252,252,252), RGB(255,255,255), RGB(246,248,252),
-    RGB(205,232,255), RGB(30,30,30), RGB(70,70,70),
-    RGB(33,118,214), RGB(255,255,255), RGB(240,240,240), RGB(90,90,90),
-    RGB(33,118,214), RGB(220,220,220) };
+    RGB(205,232,255), RGB(30,30,30), RGB(122,122,122),
+    RGB(70,167,237), RGB(255,255,255), RGB(240,240,240), RGB(122,122,122),
+    RGB(70,167,237), RGB(160,166,170), RGB(240,240,240), RGB(240,240,240),
+    RGB(235,244,254), RGB(240,240,240), RGB(3,115,118), RGB(139,139,139),
+    RGB(229,232,239), RGB(211,220,230) };
 static const ThemePal kThemeDark = {
     RGB(38,38,38), RGB(30,30,30), RGB(28,28,28), RGB(34,34,34),
     RGB(55,85,120), RGB(220,220,220), RGB(150,150,150),
     RGB(33,118,214), RGB(255,255,255), RGB(38,38,38), RGB(200,200,200),
-    RGB(33,118,214), RGB(70,70,70) };
+    RGB(33,118,214), RGB(70,70,70), RGB(38,38,38), RGB(44,44,44),
+    RGB(48,56,66), RGB(38,38,38), RGB(3,115,118), RGB(90,90,90),
+    RGB(52,58,66), RGB(70,78,88) };
 static const ThemePal& ThemeCol(){ return g_theme==1?kThemeDark:kThemeLight; }
 // L-09: 主题化系统控件（Edit/Static/ComboBox/TreeView/ListBox）的背景刷。
 // 系统要求 WM_CTLCOLOR* 返回的刷子在控件重绘期间持续有效，因此缓存到全局，
@@ -422,6 +465,14 @@ static void rebuildThemeBrushes(){
 // across tabs either.
 static int g_cfgSocksVer=0;                       // 0=none 1=SOCKS4 2=SOCKS5 3=HTTP CONNECT
 static std::string g_cfgSocksAddr, g_cfgSocksUser, g_cfgSocksPass; static int g_cfgSocksPort=1080;
+// P-13: the raw stored value of the SOCKS password (ciphertext). Kept so a lazy
+// resolve works before the master vault is unlocked.
+static std::string g_cfgSocksPassStored;
+static std::string mpDecryptField(const std::string& stored);   // defined later
+static std::string socksPassResolved(){
+    if(!g_cfgSocksPass.empty()) return g_cfgSocksPass;
+    return g_cfgSocksPassStored.empty()?std::string():mpDecryptField(g_cfgSocksPassStored);
+}
 // T-11: proxy exclusion list (comma/semicolon separated). Hosts matching are
 // dialed directly, bypassing the proxy. Empty = no exclusions.
 static std::string g_cfgSocksExclude;
@@ -493,6 +544,23 @@ static HWND g_qcDefSess=nullptr;   // S-07 默认会话下拉（快速连接栏�
 // display order of *visible* content IDs; g_botTabOn tracks whether a content
 // page is currently open (closed tabs stay in g_botTabOn=false until restored).
 static HWND g_botTab; static int g_botPage=0;
+static HWND g_queueTopLine=nullptr;   // 队列上沿 1px #A0A6AA 分隔线（盖在 TabControl 之上）
+static LRESULT CALLBACK QueueLineProc(HWND h,UINT m,WPARAM wp,LPARAM lp){
+    if(m==WM_PAINT){
+        PAINTSTRUCT ps; HDC dc=BeginPaint(h,&ps);
+        RECT rc; GetClientRect(h,&rc);
+        HBRUSH b=CreateSolidBrush(RGB(0xA0,0xA6,0xAA));
+        FillRect(dc,&rc,b); DeleteObject(b);
+        EndPaint(h,&ps); return 0;
+    }
+    if(m==WM_ERASEBKGND) return 1;
+    return DefWindowProcW(h,m,wp,lp);
+}
+static HWND g_qHeader=nullptr;   // 队列列头（自绘 24px #E5E8EF 带，Xftp 实测）
+// 文件列表 hover 行（Xftp 1:1：悬停行底 #F0F0F0，选中行底 #CDE8FF）.
+// 每个列表单独记录，-1 = 没有悬停行。
+static int g_locHoverRow=-1, g_remHoverRow=-1;
+static bool g_listTracking=false;   // MOUSELEAVE 是否已注册
 static int  g_botTabOrder[2]={0,1};     // display position -> content ID
 static bool g_botTabOn[2]={true,true};  // content ID -> open?
 static int  g_tabDragFrom=-1;           // content ID being dragged, -1=none
@@ -504,6 +572,10 @@ static POINT g_tabDragPt{0,0};
 static const int kTabDragThresh=5;
 // 全局 UI 字体：Segoe UI，让整体观感贴近 Xftp（默认 DEFAULT_GUI_FONT 是宋体，又小又糊）。
 static HFONT g_hFont=nullptr; static int g_fontH=16;
+static HFONT g_hTabFont=nullptr;   // 标签栏字体：Xftp 实测 12px em（正文 11px）
+// 快速连接框 placeholder 专用字体：灰度抗锯齿。ClearType 字体在自绘灰字上
+// 会沿字形边缘产生红/蓝子像素彩边（用户截图确认），Xftp 原图是纯灰字。
+static HFONT g_hPlaceholderFont=nullptr;
 // V-07: Per-Monitor DPI 状态。g_dpi 为当前监视器 DPI（96/120/144...），
 // g_dpiScale 用于把 96dpi 基准的固定像素布局缩放到实际 DPI。初始 96，
 // 由 WM_DPICHANGED（或创建时 GetDpiForWindow）更新。
@@ -519,12 +591,35 @@ enum { CLW_LOC=0, CLW_REM, CLW_QUEUE, CLW_SESS, CLW_LIST_COUNT };
 static const int g_colWDef[CLW_LIST_COUNT][12] = {
     {200,90,62,188,0,0,0,0,0,0,0,0},              // 本地面板 4 列
     {120,70,50,125,90,130,0,0,0,0,0,0},           // 远程面板 6 列（Xftp 对齐）
-    {160,70,90,70,140,40,140,70,90,86,0,0},        // 队列 10 列（含方向 <--> 与经过时间）
+    {180,75,90,75,150,56,150,0,0,0,0,0},           // 队列 7 列（Xftp 8 原图：到远程路径止）
     {60,130,0,0,0,0,0,0,0,0,0,0}
 };
-static const int g_colWCount[CLW_LIST_COUNT] = {4,6,10,2};   // 远程 4→6 列；队列 8→10 列
+static const int g_colWCount[CLW_LIST_COUNT] = {4,6,7,2};   // 队列按 Xftp 原图 7 列
 static int g_colW[CLW_LIST_COUNT][12];   // 0 => default
 static HWND g_colWList[CLW_LIST_COUNT]; // pane HWNDs, set by layout_ui.inc
+
+// ---- Xftp 同款 前进/后退 历史（本地/远程各一组栈）----
+// 定义在 layout_ui.inc 之前：AddrBtnProc 画前进/后退箭头时需要 can*Back/Fwd()。
+static std::vector<std::string> g_locBack, g_locFwd;
+static std::vector<std::string> g_remBack, g_remFwd;
+static bool canLocBack(){ return !g_locBack.empty(); }
+static bool canLocFwd(){ return !g_locFwd.empty(); }
+static bool canRemBack(){ return !g_remBack.empty(); }
+static bool canRemFwd(){ return !g_remFwd.empty(); }
+static void navLocalDirect(HWND hwnd, const std::string& target);
+static void navRemoteDirect(HWND hwnd, const std::string& target);
+static void goLocalBack(HWND hwnd);
+static void goLocalFwd(HWND hwnd);
+static void goRemBack(HWND hwnd);
+static void goRemFwd(HWND hwnd);
+// 下拉菜单目标宽度（= 路径框宽度），供 owner-draw WM_MEASUREITEM 使用
+static int g_dropTargetW = 0;
+
+// ---- Xftp 地址栏底色带 ----
+// 地址栏有一条贯穿的浅灰带，让地址栏与上方标签行、下方白色表头区分开。
+// 矩形由 layout_ui.inc 计算写入，主窗口 WM_ERASEBKGND 据此填 addrBand 底色。
+static RECT g_addrBandRect = {0,0,0,0};   // 地址栏底色带（本地+远程整体一条）
+static RECT g_qcBandRect = {0,0,0,0};     // 快速连接栏底色带（Xftp：整条 #FFFFFF）
 // G-08: persisted column display order. g_colOrder[list][slot] = column index
 // shown at that display slot (slot 0 is leftmost). Default is identity
 // {0,1,2,...}. Saved when the user drags a column header (HDS_DRAGDROP),
@@ -532,7 +627,7 @@ static HWND g_colWList[CLW_LIST_COUNT]; // pane HWNDs, set by layout_ui.inc
 static int g_colOrder[CLW_LIST_COUNT][12] = {
     {0,1,2,3,4,5,6,7,8,9,10,11},
     {0,1,2,3,4,5,6,7,8,9,10,11},
-    {0,1,2,3,4,5,6,7,8,9,10,11},   // 队列 10 列：0..9，末列 9=经过时间
+    {0,1,2,3,4,5,6,7,8,9,10,11},   // 队列 7 列有效（0..6）
     {0,1,2,3,4,5,6,7,8,9,10,11}
 };
 // G-08: set while RefreshAllHeaders rewrites column headers, so the
@@ -541,27 +636,24 @@ static int g_colOrder[CLW_LIST_COUNT][12] = {
 static bool g_inRefreshHeaders=false;
 
 static HFONT UiFont(){ return g_hFont; }
+static HFONT TabFont(){ return g_hTabFont?g_hTabFont:g_hFont; }
+// Xftp 8 实测：正文 Microsoft YaHei 11px em；标签栏文字 12px em。
+// 之前误判为 150% DPI 而回退——本机实测 GetDpiForSystem()=96，按 spec 执行。
 static void CreateUiFont(){
-    // 用系统默认 UI 字体族（中文系统为微软雅黑/Segoe UI），按当前 DPI 缩放高度。
-    NONCLIENTMETRICSW ncm{}; ncm.cbSize=sizeof(ncm);
-    if(SystemParametersInfoW(SPI_GETNONCLIENTMETRICS,0,&ncm,0)){
-        int h=ncm.lfMessageFont.lfHeight<0 ? ncm.lfMessageFont.lfHeight : -16;
-        h = h - 1; // 稍大 1px 提升可读性
-        // V-07: 缩放字高到当前 DPI（96dpi 基准 h，实际 DPI 按比例放大）。
-        h = -(int)((-h)*g_dpiScale+0.5f);
-        g_fontH=h;
-        if(g_hFont) DeleteObject(g_hFont);
-        ncm.lfMessageFont.lfHeight=h;
-        ncm.lfMessageFont.lfWeight=FW_NORMAL;
-        g_hFont=CreateFontIndirectW(&ncm.lfMessageFont);
-    }
-    if(!g_hFont){
-        int fh=-(int)(16*g_dpiScale+0.5f);
-        g_hFont=CreateFontW(fh,0,0,0,FW_NORMAL,0,0,0,
-            DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY,DEFAULT_PITCH|FF_DONTCARE,L"Segoe UI");
-        g_fontH=fh;
-    }
+    int h=-(int)(11*g_dpiScale+0.5f);
+    if(g_hFont) DeleteObject(g_hFont);
+    g_hFont=CreateFontW(h,0,0,0,FW_NORMAL,0,0,0,
+        DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,
+        CLEARTYPE_QUALITY,DEFAULT_PITCH|FF_DONTCARE,L"Microsoft YaHei");
+    if(g_hTabFont) DeleteObject(g_hTabFont);
+    g_hTabFont=CreateFontW(-(int)(12*g_dpiScale+0.5f),0,0,0,FW_NORMAL,0,0,0,
+        DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,
+        CLEARTYPE_QUALITY,DEFAULT_PITCH|FF_DONTCARE,L"Microsoft YaHei");
+    if(g_hPlaceholderFont) DeleteObject(g_hPlaceholderFont);
+    g_hPlaceholderFont=CreateFontW(h,0,0,0,FW_NORMAL,0,0,0,
+        DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,
+        ANTIALIASED_QUALITY,DEFAULT_PITCH|FF_DONTCARE,L"Microsoft YaHei");
+    g_fontH=h;
 }
 // V-07: 初始 DPI（窗口创建前调用）。PerMonitorV2 下用系统 DPI 起步，
 // 之后 WM_DPICHANGED 按监视器精确更新。Windows 10+ 直接调用 GetDpiForSystem。
@@ -691,7 +783,7 @@ static void parseListLine(const std::string& line,FileInfo& fi){
             if(spaces>=5) fi.size=strtoull(line.c_str()+sp5,nullptr,10);
             fi.name = nameStart? line.substr(nameStart) : line;
         }
-        return;
+        // fall through to tail sanitization
     }
     // DOS style: 11-29-2026  20:11  <DIR>  name
     if(line.find("<DIR>")!=std::string::npos) fi.isDir=true;
@@ -710,6 +802,12 @@ static void parseListLine(const std::string& line,FileInfo& fi){
         for(size_t i=start;i<line.size();++i){ if(line[i]==' '&&i>start&&line[i-1]!=' '){ if(++sp>=1){ start=i+1; break; } } }
         if(start<line.size()&&start>0){ while(start<line.size()&&line[start]==' ') ++start; fi.name=line.substr(start); }
     }
+    // ---- P0#5: sanitize the filename before leaving the parser.
+    // Every FTP LIST / MLSD / UNIX / DOS style parser above just extracted the
+    // name byte-for-byte; a hostile or misbehaving server could pack '..\' or
+    // Windows-reserved characters into what will later become a local segment.
+    // We sanitize once here so every downstream consumer sees a safe filename.
+    if (!fi.name.empty()) fi.name = sanitizeFilename(fi.name);
 }
 static void listLocal(const std::string& dir,std::vector<FileInfo>& out){
     out.clear();
@@ -850,7 +948,7 @@ static TabCtx& ensureTab(int i){
         t.jumpHost=g_cfgJumpHost; t.jumpUser=g_cfgJumpUser; t.jumpPort=g_cfgJumpPort;
         t.socksVer=g_cfgSocksVer; t.socksPort=g_cfgSocksPort;
         t.socksAddr=g_cfgSocksAddr; t.socksUser=g_cfgSocksUser;
-        t.socksPass=g_cfgSocksPass; t.socksExclude=g_cfgSocksExclude;
+        t.socksPass=socksPassResolved(); t.socksExclude=g_cfgSocksExclude;
         t.authInit=true;
     }
     return t;
@@ -885,10 +983,22 @@ static std::string g_masterVerifyHash;  // base64 校验哈希(16字节 PBKDF2 �
 // cached; all session records decrypt with it (v2, per-record IV). Legacy
 // "enc:" records (per-record salt) fall back to the old path.
 static BYTE g_masterKey[32]; static bool g_masterKeyValid=false;
+// P-13: v3 uses AES-256-GCM with a key derived from a SEPARATE [master] encSalt,
+// so the verify hash (PBKDF2 over verifySalt) no longer leaks any enc key bytes.
+// g_masterKey above stays as the legacy key that reads existing v2 records.
+static BYTE g_masterV3Key[32]; static bool g_masterV3KeyValid=false;
+static std::string g_masterEncSalt;   // base64 of 16 random bytes
 static const char* MP_ENC_PREFIX="enc:";
 static const char* MP_ENC_V2_PREFIX="enc:v2:";
+static const char* MP_ENC_V3_PREFIX="enc:v3:";
 static const char* DP_ENC_PREFIX="dp:";
 static bool mpIsEncrypted(const std::string& v){ return v.rfind(MP_ENC_PREFIX,0)==0 || v.rfind(DP_ENC_PREFIX,0)==0; }
+// v1/v2 records need migration to v3 once unlocked.
+static bool mpIsLegacyCipher(const std::string& v){
+    if(v.rfind(MP_ENC_V3_PREFIX,0)==0) return false;
+    if(v.rfind(MP_ENC_V2_PREFIX,0)==0) return true;
+    return v.rfind(MP_ENC_PREFIX,0)==0;   // v1 (not dp:, handled by DPAPI)
+}
 // P0#4: when a master password is enabled but not unlocked, encryption is not
 // possible. Returning the plaintext silently downgraded the stored credential,
 // so the caller must decide what to write; this returns an empty string meaning
@@ -897,8 +1007,13 @@ static std::string mpEncryptField(const std::string& plain){
     if(plain.empty()) return plain;
     if(g_masterEnabled){
         if(g_masterPass.empty()) return std::string();  // locked: caller keeps ciphertext
-        // P-12: prefer v2 (cached master key, per-record IV) once the key is
-        // available; fall back to the legacy per-record-salt format.
+        // P-13: authenticated v3 (AES-256-GCM) is the only format we write now.
+        // If it is unlocked we NEVER silently downgrade to an unauthenticated format.
+        if(g_masterV3KeyValid){
+            std::string e=mpEncryptV3(plain,g_masterV3Key);
+            return e.empty()?std::string():std::string(MP_ENC_V3_PREFIX)+e;
+        }
+        // Fallback only when the v3 key is unavailable (should not happen once unlocked).
         if(g_masterKeyValid){
             std::string e=mpEncryptV2(plain,g_masterKey);
             if(!e.empty()) return std::string(MP_ENC_V2_PREFIX)+e;
@@ -916,6 +1031,11 @@ static std::string mpDecryptField(const std::string& stored){
         return dpUnprotect(blob);   // S-08: DPAPI (no master password)
     }
     if(!mpIsEncrypted(stored)) return stored;              // 明文（未加密的旧会话）
+    // P-13: v3 (AES-256-GCM) uses the dedicated key; a tag mismatch -> "".
+    if(stored.rfind(MP_ENC_V3_PREFIX,0)==0){
+        if(!g_masterV3KeyValid) return "";                  // not unlocked
+        return mpDecryptV3(stored.substr(strlen(MP_ENC_V3_PREFIX)),g_masterV3Key);
+    }
     // P-12: v2 records use the cached master key; legacy "enc:" records keep
     // the per-record-salt derivation.
     if(stored.rfind(MP_ENC_V2_PREFIX,0)==0){
@@ -1119,6 +1239,10 @@ struct Session {
     bool fav=false;
     // Xftp 1:1: folders group sessions (S-02); per-session keys/jump host (S-01).
     std::string folder, keyPath, jumpHost, jumpUser, comment;
+    // P0#8: dedicated jump-host password. Empty means "reuse the target password
+    // when the jump user is the same account". Stored like `pass`: the raw value
+    // on disk is kept in jumpPassStored so a locked vault never loses it.
+    std::string jumpPass, jumpPassStored;
     // P0#3/#4: the value as read from disk. While a master password is enabled
     // this is the ciphertext, so an unresolved session never loses its secret.
     std::string passStored;
@@ -1180,6 +1304,7 @@ static void loadSessions(){
     g_masterEnabled=(iniGet(g_sessionsPath,"master","enabled","0")=="1");
     g_masterVerifySalt=iniGet(g_sessionsPath,"master","verifySalt","");
     g_masterVerifyHash=iniGet(g_sessionsPath,"master","verifyHash","");
+    g_masterEncSalt=iniGet(g_sessionsPath,"master","encSalt","");   // P-13: v3 key salt
     for(int i=0;i<n;i++){ char sec[32]; sprintf(sec,"session%d",i);
         Session s; s.name=iniGet(g_sessionsPath,sec,"name",""); s.host=iniGet(g_sessionsPath,sec,"host",""); s.user=iniGet(g_sessionsPath,sec,"user",""); s.pass=iniGet(g_sessionsPath,sec,"pass",""); s.port=atoi(iniGet(g_sessionsPath,sec,"port","21").c_str()); s.proto=iniGet(g_sessionsPath,sec,"proto","FTP");
         // P0#3: keep the RAW stored value (possibly "enc:..."). Decrypting here is
@@ -1192,6 +1317,10 @@ static void loadSessions(){
         s.keyPath=iniGet(g_sessionsPath,sec,"keyPath","");
         s.jumpHost=iniGet(g_sessionsPath,sec,"jumpHost","");
         s.jumpUser=iniGet(g_sessionsPath,sec,"jumpUser","");
+        // P0#8: jump-host password, encrypted like `pass`.
+        s.jumpPass=iniGet(g_sessionsPath,sec,"jumpPass","");
+        s.jumpPassStored=s.jumpPass;
+        s.jumpPass=mpDecryptField(s.jumpPass);
         s.comment=iniGet(g_sessionsPath,sec,"comment","");
         s.profile=iniGet(g_sessionsPath,sec,"profile","");   // S-03
         g_sessions.push_back(s); }
@@ -1241,6 +1370,8 @@ static void saveSessions(){
     WritePrivateProfileStringA("master","enabled",g_masterEnabled?"1":"0",g_sessionsPath.c_str());
     WritePrivateProfileStringA("master","verifySalt",g_masterVerifySalt.c_str(),g_sessionsPath.c_str());
     WritePrivateProfileStringA("master","verifyHash",g_masterVerifyHash.c_str(),g_sessionsPath.c_str());
+    // P-13: persist (or remove, when the password is disabled) the v3 key salt.
+    WritePrivateProfileStringA("master","encSalt",g_masterEncSalt.c_str(),g_sessionsPath.c_str());
     for(size_t i=0;i<g_sessions.size();i++){ char sec[32]; sprintf(sec,"session%d",(int)i); auto& s=g_sessions[i];
         WritePrivateProfileStringA(sec,"name",s.name.c_str(),g_sessionsPath.c_str());
         WritePrivateProfileStringA(sec,"host",s.host.c_str(),g_sessionsPath.c_str());
@@ -1265,6 +1396,12 @@ static void saveSessions(){
         WritePrivateProfileStringA(sec,"keyPath",s.keyPath.c_str(),g_sessionsPath.c_str());
         WritePrivateProfileStringA(sec,"jumpHost",s.jumpHost.c_str(),g_sessionsPath.c_str());
         WritePrivateProfileStringA(sec,"jumpUser",s.jumpUser.c_str(),g_sessionsPath.c_str());
+        // P0#8: store the jump password encrypted; when the vault is locked and
+        // we cannot re-encrypt, keep the previously stored ciphertext.
+        { std::string jenc;
+          if(s.jumpPass.empty()) jenc.clear();
+          else { jenc=mpEncryptField(s.jumpPass); if(jenc.empty()) jenc=s.jumpPassStored; }
+          WritePrivateProfileStringA(sec,"jumpPass",jenc.c_str(),g_sessionsPath.c_str()); }
         WritePrivateProfileStringA(sec,"comment",s.comment.c_str(),g_sessionsPath.c_str());
         WritePrivateProfileStringA(sec,"profile",s.profile.c_str(),g_sessionsPath.c_str()); }  // S-03
     // S-03: persist authentication profiles (authprofile0..N).
@@ -1351,9 +1488,12 @@ static void loadAppSettings(){
     { char sb[512];
       GetPrivateProfileStringA("socks","addr","",sb,sizeof(sb),g_sessionsPath.c_str()); g_cfgSocksAddr=sb;
       GetPrivateProfileStringA("socks","user","",sb,sizeof(sb),g_sessionsPath.c_str()); g_cfgSocksUser=sb;
-      GetPrivateProfileStringA("socks","pass","",sb,sizeof(sb),g_sessionsPath.c_str()); g_cfgSocksPass=sb;
+      GetPrivateProfileStringA("socks","pass","",sb,sizeof(sb),g_sessionsPath.c_str());
+      g_cfgSocksPassStored=sb;
+      g_cfgSocksPass=mpDecryptField(sb);   // plaintext only when already unlocked
       GetPrivateProfileStringA("socks","exclude","",sb,sizeof(sb),g_sessionsPath.c_str()); g_cfgSocksExclude=sb; }
     g_cfgCipher      = GetPrivateProfileIntA("sftp","cipher",0,g_sessionsPath.c_str());
+    if(g_cfgCipher<0||g_cfgCipher>3) g_cfgCipher=0;   // P0: cip_rest[g_cfgCipher-1] would run off the array
     g_cfgSftpCompress= GetPrivateProfileIntA("sftp","compress",0,g_sessionsPath.c_str());
     g_cfgUseKey   = GetPrivateProfileIntA("sftp","useKey",0,g_sessionsPath.c_str());
     { char sb[1024];
@@ -1453,8 +1593,7 @@ static void loadAppSettings(){
             char* c=strchr(p,','); if(!c) break; p=c+1;
         }
         // 校验：仅当读到的序列是 0..n-1 的完整排列时才采用，否则保留默认身份
-        // 序列。旧版本 INI（如队列 9 列）会让最后一列保持 0，从而出现重复列头
-        // 与末列错位（验收 §6.2 要求末列为「经过时间」）。
+        // 序列。旧版本 INI（如队列 10 列）列数不匹配会直接忽略，保留默认。
         int cnt=g_colWCount[li];
         if(n!=cnt){ continue; }               // 列数不匹配 → 保留默认
         std::vector<char> seen(cnt,0); bool perm=true;
@@ -1494,7 +1633,17 @@ static void saveAppSettings(){
     sprintf(b,"%d",g_cfgSocksPort);   WritePrivateProfileStringA("socks","port",b,g_sessionsPath.c_str());
     WritePrivateProfileStringA("socks","addr",g_cfgSocksAddr.c_str(),g_sessionsPath.c_str());
     WritePrivateProfileStringA("socks","user",g_cfgSocksUser.c_str(),g_sessionsPath.c_str());
-    WritePrivateProfileStringA("socks","pass",g_cfgSocksPass.c_str(),g_sessionsPath.c_str());
+    {   // P-13: never write the SOCKS password in clear. When the vault is locked
+        // we cannot distinguish "cleared" from "not yet decrypted", so keep the
+        // stored ciphertext; when unlocked, honour an explicit clear.
+        std::string enc;
+        if(g_cfgSocksPass.empty()){
+            enc = (g_masterEnabled && !g_masterV3KeyValid) ? g_cfgSocksPassStored : std::string();
+        } else {
+            enc=mpEncryptField(g_cfgSocksPass);
+            if(enc.empty()) enc=g_cfgSocksPassStored;
+        }
+        WritePrivateProfileStringA("socks","pass",enc.c_str(),g_sessionsPath.c_str()); }
     WritePrivateProfileStringA("socks","exclude",g_cfgSocksExclude.c_str(),g_sessionsPath.c_str());  // T-11
     sprintf(b,"%d",g_cfgCipher);      WritePrivateProfileStringA("sftp","cipher",b,g_sessionsPath.c_str());
     sprintf(b,"%d",g_cfgSftpCompress);WritePrivateProfileStringA("sftp","compress",b,g_sessionsPath.c_str());
@@ -2122,14 +2271,35 @@ static void xferPoolInit(int n){
 }
 static void xferPoolShutdown(){
     EnterCriticalSection(&g_xferCs);
-    for(size_t i=0;i<g_xferThreads.size();++i){
+    if(g_xferThreads.empty()){ LeaveCriticalSection(&g_xferCs); return; }
+    size_t n=g_xferThreads.size();
+    for(size_t i=0;i<n;++i){
         g_xferSlotJob[i].w.cmd=WC_QUIT; g_xferSlotJob[i].h=g_mainHwnd;
         SetEvent(g_xferWake[i]);
     }
     LeaveCriticalSection(&g_xferCs);
-    for(size_t i=0;i<g_xferThreads.size();++i){
-        if(g_xferThreads[i]){ WaitForSingleObject(g_xferThreads[i],3000); CloseHandle(g_xferThreads[i]); }
-        if(g_xferWake[i]) CloseHandle(g_xferWake[i]);
+    // P0: unblock any transfer still parked in a network recv so its thread can
+    // observe WC_QUIT and exit promptly instead of hitting the leak-on-timeout path.
+    cancelAllTransfers();
+    // P0: a worker inside runUpload/runDownload blocks on a network recv for up
+    // to the socket timeout, so it may not honour WC_QUIT for several seconds.
+    // We must NOT close its wake event or free g_xferFtp / g_xferConnUp /
+    // g_xferSlotBusy until that thread has actually exited — otherwise the thread
+    // waits on a recycled handle and indexes freed vectors (use-after-free). If a
+    // thread is still busy after the budget, leak the pool: the process is exiting
+    // and leaking a few handles is strictly safer than corrupting the heap.
+    bool allExited=true;
+    for(size_t i=0;i<n;++i){
+        if(!g_xferThreads[i]) continue;
+        if(WaitForSingleObject(g_xferThreads[i],5000)!=WAIT_OBJECT_0){ allExited=false; break; }
+    }
+    if(!allExited){
+        dbgLine("xferPoolShutdown","worker still running at exit: leaking pool to avoid UAF");
+        return;
+    }
+    for(size_t i=0;i<n;++i){
+        if(g_xferThreads[i]) CloseHandle(g_xferThreads[i]);
+        if(i<g_xferWake.size() && g_xferWake[i]) CloseHandle(g_xferWake[i]);
     }
     g_xferThreads.clear(); g_xferWake.clear();
     for(size_t i=0;i<g_xferFtp.size();++i) if(g_xferFtp[i].connected) g_xferFtp[i].quit();
@@ -2317,7 +2487,7 @@ static DWORD WINAPI workerThread(LPVOID){
                     t.jumpHost=g_cfgJumpHost; t.jumpUser=g_cfgJumpUser; t.jumpPort=g_cfgJumpPort;
                     t.socksVer=g_cfgSocksVer; t.socksPort=g_cfgSocksPort;
                     t.socksAddr=g_cfgSocksAddr; t.socksUser=g_cfgSocksUser;
-                    t.socksPass=g_cfgSocksPass; t.socksExclude=g_cfgSocksExclude;
+                    t.socksPass=socksPassResolved(); t.socksExclude=g_cfgSocksExclude;
                 }
                 // T-01: FTP/FTPS/FTPES all go through the TLS-aware engine; only
                 // SFTP takes the SSH path.
@@ -2437,8 +2607,21 @@ static DWORD WINAPI workerThread(LPVOID){
                     postLog(h,"SITE CHMOD "+m+" "+w.a+" -> "+std::to_string(g_ftp.readReply()));
                 }
                 PostMessage(h,WM_APP_DONE,0,0); break;
-            case WC_DISCONNECT: if(g_useSftp) g_sftp.connected=false; else if(g_useWebdav) g_webdav.close(); else g_ftp.quit(); g_useSftp=false; g_useWebdav=false;
-                for(size_t xi=0;xi<g_xferFtp.size();++xi) if(g_xferFtp[xi].connected) g_xferFtp[xi].quit();
+            case WC_DISCONNECT:
+                // P0: make in-flight transfers stop right now. shutdown() on their
+                // data sockets unblocks a worker stuck in recv(), and the bump of
+                // g_cancelGen makes every transfer loop bail at its next check.
+                cancelAllTransfers();
+                if(g_useSftp) g_sftp.connected=false; else if(g_useWebdav) g_webdav.close(); else g_ftp.quit(); g_useSftp=false; g_useWebdav=false;
+                // P0: only close transfer connections for slots that are idle. A
+                // busy slot's worker is inside retr()/stor() on that very Ftp
+                // object; calling quit() from this thread would closesocket() and
+                // reset() its recv state mid-transfer (data race / UAF). Busy slots
+                // finish their transfer first and then release the connection.
+                { EnterCriticalSection(&g_xferCs);
+                  for(size_t xi=0;xi<g_xferFtp.size() && xi<g_xferSlotBusy.size();++xi)
+                      if(!g_xferSlotBusy[xi] && g_xferFtp[xi].connected) g_xferFtp[xi].quit();
+                  LeaveCriticalSection(&g_xferCs); }
                 PostMessage(h,WM_APP_DONE,0,0); break;
             case WC_FXP: {
                 // T-12: server-to-server transfer between two connected sessions.
@@ -2721,6 +2904,7 @@ static INT_PTR CALLBACK siteDlgProc(HWND dlg,UINT m,WPARAM wp,LPARAM){
             SetDlgItemTextW(dlg,4009,utf8ToWide(g_sessTmp.comment).c_str());
             SetDlgItemTextW(dlg,4010,utf8ToWide(g_sessTmp.jumpHost).c_str());
             SetDlgItemTextW(dlg,4011,utf8ToWide(g_sessTmp.jumpUser).c_str());
+            SetDlgItemTextW(dlg,4026,utf8ToWide(g_sessTmp.jumpPass).c_str());
             {   // 4008 is an editable combo: existing folders plus the current value
                 HWND fc=GetDlgItem(dlg,4008);
                 SendMessageW(fc,CB_RESETCONTENT,0,0);
@@ -2773,6 +2957,7 @@ static INT_PTR CALLBACK siteDlgProc(HWND dlg,UINT m,WPARAM wp,LPARAM){
                     g_sessTmp.comment = getW(4009);
                     g_sessTmp.jumpHost= getW(4010);
                     g_sessTmp.jumpUser= getW(4011);
+                    g_sessTmp.jumpPass= getW(4026);
                 }
                 // S-03: read the selected auth profile (index 0 = none).
                 {   HWND pc=GetDlgItem(dlg,4024);
@@ -3213,7 +3398,12 @@ static INT_PTR CALLBACK execDlgProc(HWND dlg,UINT m,WPARAM wp,LPARAM lp){
                 ExecCtx* ctx = new ExecCtx{cmdU8, std::string(), std::string(), false, dlg};
                 EnableWindow(GetDlgItem(dlg,3502),FALSE);  // disable Run until done
                 EnableWindow(GetDlgItem(dlg,3501),FALSE);  // freeze the input line
-                CreateThread(nullptr,0,execWorker,ctx,0,nullptr);
+                {   // P1: close the thread handle (it would leak one per Run); the
+                    // worker owns ctx and exits on its own.
+                    HANDLE th=CreateThread(nullptr,0,execWorker,ctx,0,nullptr);
+                    if(th) CloseHandle(th);
+                    else { delete ctx; EnableWindow(GetDlgItem(dlg,3502),TRUE); EnableWindow(GetDlgItem(dlg,3501),TRUE); }
+                }
                 return TRUE;
             }
                         if(LOWORD(wp)==IDCANCEL){ EndDialog(dlg,IDCANCEL); return TRUE; }
@@ -3583,19 +3773,22 @@ static INT_PTR CALLBACK masterDlgProc(HWND dlg,UINT m,WPARAM wp,LPARAM){
                     std::string hs;
                     std::vector<BYTE> salt=mpB64dec(g_masterVerifySalt);
                     mpVerifyHash(cur,salt.empty()?nullptr:salt.data(),(ULONG)salt.size(),hs);
-                    if(hs!=g_masterVerifyHash){ MessageBoxW(dlg,utf8ToWide(L(S_MASTER_MISMATCH)).c_str(),L"craftFtp",MB_ICONWARNING); return TRUE; }
+                    if(!mpEqConst(hs,g_masterVerifyHash)){ MessageBoxW(dlg,utf8ToWide(L(S_MASTER_MISMATCH)).c_str(),L"craftFtp",MB_ICONWARNING); return TRUE; }
                 }
                 if(nw.empty()){ MessageBoxW(dlg,utf8ToWide(L(S_MASTER_NEW)).c_str(),L"craftFtp",MB_ICONINFORMATION); return TRUE; }
                 if(nw!=cf){ MessageBoxW(dlg,utf8ToWide(L(S_MASTER_ENTER_NEW2)).c_str(),L"craftFtp",MB_ICONWARNING); return TRUE; }
-                // 生成校验盐+哈希，加密全部会话密码
+                // 生成校验盐+哈希，并把全部会话密码加密为新格式
                 BYTE salt[16]; BCryptGenRandom(0,salt,16,BCRYPT_USE_SYSTEM_PREFERRED_RNG);
                 g_masterVerifySalt=mpB64enc(salt,16);
                 std::string hs; mpVerifyHash(nw,salt,16,hs); g_masterVerifyHash=hs;
+                // P-13: a separate enc salt + AES-256-GCM key for v3 records.
+                BYTE esalt[16]; BCryptGenRandom(0,esalt,16,BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+                g_masterEncSalt=mpB64enc(esalt,16);
                 g_masterPass=nw; g_masterEnabled=true;
-                // P-12: derive+cache the master key once so saveSessions below
-                // writes v2 records without a PBKDF2 per session.
+                // legacy key (reads any v2 record) + v3 key (writes everything)
                 if(mpDeriveKey(nw,salt,16,100000,g_masterKey)) g_masterKeyValid=true;
-                saveSessions();                       // 触发 pass 字段重写为 enc: 密文
+                if(mpDeriveKey(nw,esalt,16,150000,g_masterV3Key)) g_masterV3KeyValid=true;
+                saveSessions();                       // 触发 pass 字段重写为 enc:v3 密文
                 MessageBoxW(dlg,utf8ToWide(L(S_MASTER_SET_OK)).c_str(),L"craftFtp",MB_ICONINFORMATION);
                 masterSetStatus(dlg);
                 EnableWindow(GetDlgItem(dlg,3401),TRUE);
@@ -3609,7 +3802,8 @@ static INT_PTR CALLBACK masterDlgProc(HWND dlg,UINT m,WPARAM wp,LPARAM){
                 // 关闭：解密全部会话为明文，清除校验值
                 g_masterEnabled=false; g_masterPass.clear();
                 g_masterKeyValid=false; memset(g_masterKey,0,sizeof(g_masterKey));   // P-12
-                g_masterVerifySalt.clear(); g_masterVerifyHash.clear();
+                g_masterV3KeyValid=false; memset(g_masterV3Key,0,sizeof(g_masterV3Key));   // P-13
+                g_masterVerifySalt.clear(); g_masterVerifyHash.clear(); g_masterEncSalt.clear();
                 saveSessions();
                 MessageBoxW(dlg,utf8ToWide(L(S_MASTER_CLEARED)).c_str(),L"craftFtp",MB_ICONINFORMATION);
                 masterSetStatus(dlg);
@@ -3638,21 +3832,51 @@ static void masterUnlockAtStartup(HWND h){
         std::string hs;
         std::vector<BYTE> salt=mpB64dec(g_masterVerifySalt);
         mpVerifyHash(g_masterPass,salt.empty()?nullptr:salt.data(),(ULONG)salt.size(),hs);
-        if(hs!=g_masterVerifyHash){
+        if(!mpEqConst(hs,g_masterVerifyHash)){
             g_masterPass.clear();
             MessageBoxW(h,utf8ToWide(L(S_MASTER_WRONG)).c_str(),L"craftFtp",MB_ICONWARNING);
             logLine("Master unlock failed");
         } else {
-            // P-12: derive+cache the master key once; every session record then
-            // decrypts with it (v2) instead of a per-record PBKDF2(100k).
+            // P-12: derive+cache the legacy master key once; existing v2 records
+            // decrypt with it (per-record IV) instead of a per-record PBKDF2(100k).
             { std::vector<BYTE> sk=mpB64dec(g_masterVerifySalt);
               if(!sk.empty() && mpDeriveKey(g_masterPass,sk.data(),(ULONG)sk.size(),100000,g_masterKey))
                   g_masterKeyValid=true; }
-            // P0#3: sessions were loaded while locked; recover their secrets now.
+            // P-13: derive the v3 (AES-256-GCM) key from a SEPARATE encSalt; create
+            // that salt on first unlock of an install that predates v3.
+            { std::vector<BYTE> es=mpB64dec(g_masterEncSalt);
+              if(es.size()!=16){
+                  BYTE ns[16];
+                  if(BCryptGenRandom(0,ns,16,BCRYPT_USE_SYSTEM_PREFERRED_RNG)>=0){
+                      g_masterEncSalt=mpB64enc(ns,16);
+                      es.assign(ns,ns+16);
+                  }
+              }
+              if(es.size()==16 && mpDeriveKey(g_masterPass,es.data(),(ULONG)es.size(),150000,g_masterV3Key))
+                  g_masterV3KeyValid=true; }
+            // P0#3: sessions/profiles/socks were loaded while locked; recover their
+            // secrets now. P-13: also jumpPass, which the old loop forgot.
+            bool legacy=false;
             for(auto& s2 : g_sessions){
                 s2.pass = mpDecryptField(s2.passStored);
+                if(!s2.jumpPassStored.empty()) s2.jumpPass = mpDecryptField(s2.jumpPassStored);
+                if(mpIsLegacyCipher(s2.passStored)||mpIsLegacyCipher(s2.jumpPassStored)) legacy=true;
                 if(s2.pass.empty() && mpIsEncrypted(s2.passStored))
                     logLine("Session '"+s2.name+"' could not be decrypted (wrong master password?)");
+            }
+            for(auto& p : g_profiles){
+                p.pass = mpDecryptField(p.passStored);
+                if(mpIsLegacyCipher(p.passStored)) legacy=true;
+            }
+            if(!g_cfgSocksPassStored.empty()){
+                g_cfgSocksPass = mpDecryptField(g_cfgSocksPassStored);
+                if(mpIsLegacyCipher(g_cfgSocksPassStored)) legacy=true;
+            }
+            // P-13: rewrite every v1/v2 record as authenticated v3 exactly once.
+            if(legacy && g_masterV3KeyValid){
+                saveSessions();
+                saveAppSettings();
+                logLine("Credentials migrated to enc:v3 (AES-256-GCM)");
             }
             logLine("Master unlocked");
         }
@@ -3975,10 +4199,11 @@ static void syncRunCompareOnly(HWND dlg,bool showMsg){
     j->localDir=g_localDir; j->remoteDir=g_remoteDir; j->showMsg=showMsg;
     SetCursor(LoadCursor(nullptr,IDC_WAIT));
     EnableWindow(dlg,FALSE);
-    if(!CreateThread(nullptr,0,syncScanThreadProc,j,0,nullptr)){
+    HANDLE th=CreateThread(nullptr,0,syncScanThreadProc,j,0,nullptr);
+    if(!th){
         SetCursor(LoadCursor(nullptr,IDC_ARROW)); EnableWindow(dlg,TRUE); delete j;
         MessageBoxW(dlg,L"Sync scan failed to start",L"craftFtp",MB_ICONERROR);
-    }
+    } else CloseHandle(th);   // P1: do not leak the thread handle
 }
 
 static INT_PTR CALLBACK syncDlgProc(HWND dlg,UINT m,WPARAM wp,LPARAM lp){    switch(m){
@@ -4264,7 +4489,7 @@ static bool parseXshellSession(const std::string& file,Session& out){
     out.host=host; out.user=user;
     out.port=portS.empty()?((cp=="SFTP")?22:21):atoi(portS.c_str());
     out.proto=cp;
-    out.pass.clear(); out.fav=false; out.folder=""; out.keyPath=""; out.jumpHost=""; out.jumpUser=""; out.comment="";
+    out.pass.clear(); out.fav=false; out.folder=""; out.keyPath=""; out.jumpHost=""; out.jumpUser=""; out.jumpPass=""; out.jumpPassStored=""; out.comment="";
     return true;
 }
 static void importXshellSessions(HWND h,bool silent=false){
@@ -4567,7 +4792,14 @@ static void thumbShutdown(void){
     if(!g_thumbThread) return;
     InterlockedExchange(&g_thumbStop,1);
     SetEvent(g_thumbWake);
-    WaitForSingleObject(g_thumbThread,2000);
+    if(WaitForSingleObject(g_thumbThread,5000)!=WAIT_OBJECT_0){
+        // P0: the decoder is still inside FileThumbBitmap (WIC decoding a large
+        // image). Closing g_thumbWake now would make the worker wait on a dead
+        // handle, and DeleteCriticalSection would leave it entering a destroyed
+        // CS on the next wake. Leak instead — the process is exiting.
+        dbgLine("thumbShutdown","decoder still running at exit: leaking worker state to avoid UAF");
+        return;
+    }
     CloseHandle(g_thumbThread); g_thumbThread=nullptr;
     CloseHandle(g_thumbWake);   g_thumbWake=nullptr;
     { EnterCriticalSection(&g_thumbCs); g_thumbPending.clear(); LeaveCriticalSection(&g_thumbCs); }
@@ -4744,43 +4976,254 @@ static void DrawSessionItem(DRAWITEMSTRUCT* ds){
     }
 }
 // 站点管理器标题栏：浅灰底（Xftp 分组标题风格）
-// 快速连接栏输入框：Xftp 风格 1px 扁平边框（非客户区自绘）。默认浅灰，聚焦变蓝。
+// 快速连接栏输入框：Xftp 8 1:1 实测**没有**任何外框——主机名/用户名/密码三个
+// 输入框都是纯白底、直接坐在 240 灰的栏上，只有聚焦时才出现一圈蓝色描边。
+// 之前每帧都画 1px 158 灰外框，三个框被框成「三个大方块」，和原图并排看最扎眼。
+// 现在：未聚焦不画任何东西；聚焦只画 1px 蓝框。
+// 边框三态：聚焦=蓝框，悬停=淡灰框，空闲=无边框（Xftp 同款）。
 static void DrawFlatEditBorder(HWND h,HDC dc,bool focused){
     RECT rc; GetWindowRect(h,&rc);
     int w=rc.right-rc.left, hh=rc.bottom-rc.top;
-    // A 200-level grey was invisible on the white toolbar strip; use a mid grey
-    // so the address bars read as fields (Xftp draws a visible 1px outline).
-    COLORREF c = focused ? RGB(0,120,215) : RGB(158,166,178);
-    HBRUSH br=CreateSolidBrush(c);
-    // 画 1px 外框（上/下/左/右）
     RECT edges[4]={
         {0,0,w,1},           // top
         {0,hh-1,w,hh},       // bottom
         {0,0,1,hh},          // left
         {w-1,0,w,hh},        // right
     };
-    // corners are covered by the vertical edges; nothing else to fill
+    // 快速连接框：Xftp 实测无可见外框；用户实测聚焦时底部线像多余下划线，
+    // 这里只把四边刷白清掉旧框，不再画任何聚焦线/悬停线。
+    if(h==g_qcHost||h==g_qcUser||h==g_qcPass){
+        HBRUSH white=CreateSolidBrush(ThemeCol().listBg);
+        for(int i=0;i<4;i++) FillRect(dc,&edges[i],white);
+        DeleteObject(white);
+        return;
+    }
+    // 地址栏路径框：常态 1px #B4B4B4，聚焦蓝框（spec §2.6）。
+    COLORREF c=focused?RGB(0,120,215):RGB(0xB4,0xB4,0xB4);
+    HBRUSH br=CreateSolidBrush(c);
     for(int i=0;i<4;i++) FillRect(dc,&edges[i],br);
     DeleteObject(br);
+}
+// 快速连接栏输入框：占位文字左内边距 = 30px 窗口坐标（控件起点 x=6），
+// 也就是控件内 24px；Xftp 原图左侧 17px 处有一个小图标，文字紧随其后。
+// 地址栏路径框仍保持 1px 边框 + 小内边距，不受这里影响。
+static int qcTextInset(HWND h){ return (h==g_qcHost||h==g_qcUser||h==g_qcPass) ? DPI(8) : DPI(1); }
+// 密码圆点用固定等宽单元格：Xftp 的掩码是等距圆点，不能按真实字符宽度画
+// （'i' 窄 'w' 宽会导致间距忽大忽小）。用一个等宽宽字符（全角 ０）的度量
+// 作为单元格宽度，圆点与 caret 都按它定位，保证「均匀 + 点末尾对齐」。
+static int qcDotCellW(HWND h){
+    HDC dc=GetDC(h);
+    HFONT of=(HFONT)SelectObject(dc,UiFont());
+    SIZE sz{}; GetTextExtentPoint32W(dc,L"０",1,&sz);
+    SelectObject(dc,of); ReleaseDC(h,dc);
+    return sz.cx>0?sz.cx:DPI(7);
+}
+// 控件空闲时显示的灰色占位文字（主机/用户/密码各取自身文案）。
+// W() 返回临时 std::wstring：直接 c_str() 会在函数返回后悬空，
+// 用函数内静态 std::wstring 持有，语言切换时同步更新。
+static const wchar_t* FlatEditPlaceholder(HWND hh){
+    static std::wstring host, user, pass;
+    static int lastLang=-1;
+    int lang=(int)g_lang;
+    if(lang!=lastLang){
+        lastLang=lang;
+        host=W(S_QC_HOST); user=W(S_QC_USER); pass=W(S_QC_PASS);
+    }
+    if(hh==g_qcHost) return host.c_str();
+    if(hh==g_qcUser) return user.c_str();
+    if(hh==g_qcPass) return pass.c_str();
+    return nullptr;
+}
+// 快速连接框完全自绘后，任何 EDIT 状态变化都必须整窗立即重绘。
+// 否则 EDIT 在鼠标点击/按键时会只失效一小块并自行按默认基线绘制，
+// 我们的 WM_PAINT 又被裁剪到该小块，旧字形留在原地 → 重影 / 看起来删不掉。
+// 光标（caret）由 EDIT 按系统默认基线绘制，贴在控件顶部；而文字是我们用
+// DT_VCENTER 自绘居中的，两者垂直位置不一致 → 看起来「光标没居中」。
+// caret 不属于 WM_PAINT 绘制内容，必须单独 SetCaretPos 校正 y 到垂直中心；
+// x 保留 EDIT 按插入点计算的值，保证打字/点击定位/退格都跟随光标。
+static void QcCenterCaret(HWND h){
+    if(!(h==g_qcHost||h==g_qcUser||h==g_qcPass)) return;
+    if(GetFocus()!=h) return;
+    POINT cp{};
+    if(!GetCaretPos(&cp)) return;
+    RECT wr; GetWindowRect(h,&wr);
+    int ht=wr.bottom-wr.top;
+    HDC dc=GetDC(h);
+    TEXTMETRICW tm{};
+    HFONT of=(HFONT)SelectObject(dc,UiFont());
+    GetTextMetricsW(dc,&tm);
+    SelectObject(dc,of);
+    ReleaseDC(h,dc);
+    int caretH=tm.tmHeight>0?tm.tmHeight:16;
+    int wantY=(ht-caretH)/2;
+    if(wantY<0) wantY=0;
+    // 密码框圆点是等宽单元格，caret 的 x 也要按等宽覆盖，否则 EDIT 默认
+    // 按真实字符宽度定位光标，会停在圆点中间/点不到末尾。
+    int wantX=cp.x;
+    if(h==g_qcPass){
+        int ss=0,se=0;
+        SendMessageW(h,EM_GETSEL,(WPARAM)&ss,(LPARAM)&se);
+        wantX=qcTextInset(h)+ss*qcDotCellW(h);
+    }
+    if(cp.x!=wantX||cp.y!=wantY) SetCaretPos(wantX,wantY);
+}
+static void QcForceRepaint(HWND h){
+    InvalidateRect(h,nullptr,TRUE);
+    RedrawWindow(h,nullptr,nullptr,RDW_INVALIDATE|RDW_UPDATENOW|RDW_ERASE);
+    // 必须在重绘之后校正：BeginPaint/EndPaint 会自动 Show/Hide caret，
+    // 重绘还可能让 EDIT 重新 SetCaretPos 到默认基线。
+    QcCenterCaret(h);
 }
 static LRESULT CALLBACK FlatEditProc(HWND h,UINT m,WPARAM wp,LPARAM lp,
                                      UINT_PTR idSub, DWORD_PTR ref){
     (void)idSub;(void)ref;
+    const bool qc=(h==g_qcHost||h==g_qcUser||h==g_qcPass);
+    // 快速连接三框完全自绘：背景、占位灰字、真实输入（含密码掩码）都由
+    // 这里一次性画完整，不再依赖 EDIT 默认绘制。原因：
+    // 1) 单行 EDIT 默认文字偏上，无法用 EM_SETRECT 调整；以前靠
+    //    WM_NCCALCSIZE 下移客户区，会留下未刷新的窄条，退格后残影看起来像
+    //    “删不掉”。现在用 DT_VCENTER 直接居中，去掉该 hack。
+    // 2) 内存位图必须用控件 DC 创建：CreateCompatibleDC(nullptr) 得到的
+    //    是 1-bit 兼容 DC，再用它 CreateCompatibleBitmap 会得到单色位图，
+    //    灰字变黑、ClearType 变锐利、出现彩边/残影（实测根因）。
+    if(qc && m==WM_PAINT){
+        const wchar_t* ph=FlatEditPlaceholder(h);
+        wchar_t raw[512]={0}; GetWindowTextW(h,raw,512);
+        bool focused=(GetPropW(h,L"CFFlatFocus")!=nullptr);
+        RECT wr; GetWindowRect(h,&wr);
+        int w=wr.right-wr.left, ht=wr.bottom-wr.top;
+        PAINTSTRUCT ps; HDC dc=BeginPaint(h,&ps);
+        HDC mem=CreateCompatibleDC(dc);
+        if(mem){
+            HBITMAP bm=CreateCompatibleBitmap(dc,w,ht);
+            if(bm){
+                HBITMAP oldbm=(HBITMAP)SelectObject(mem,bm);
+                RECT rc{0,0,w,ht};
+                HBRUSH bg=CreateSolidBrush(ThemeCol().listBg);
+                FillRect(mem,&rc,bg); DeleteObject(bg);
+                RECT trc=rc; trc.left+=qcTextInset(h); trc.right-=DPI(2);
+                SetBkMode(mem,OPAQUE);
+                SetBkColor(mem,ThemeCol().listBg);
+                HFONT of=(HFONT)SelectObject(mem,UiFont());
+                if(ph && raw[0]==0 && !focused){
+                    // Xftp 规格：占位灰字 #7A7A7A。
+                    SetTextColor(mem,RGB(0x7A,0x7A,0x7A));
+                    DrawTextW(mem,ph,-1,&trc,
+                        DT_SINGLELINE|DT_VCENTER|DT_LEFT|DT_NOPREFIX);
+                }else if(raw[0]!=0){
+                    int ss=0,se=0;
+                    SendMessageW(h,EM_GETSEL,(WPARAM)&ss,(LPARAM)&se);
+                    const bool pwd=(GetWindowLongPtrW(h,GWL_STYLE)&ES_PASSWORD)!=0;
+                    // Xftp 密码框是等距圆点：用固定等宽单元格画，不再按真实
+                    // 字符宽度（否则 i/w 宽度不同导致间距忽大忽小）。caret 的
+                    // x 在 QcCenterCaret 里同样按等宽覆盖，保证点末尾能对齐。
+                    // 选区按 EM_GETSEL 画高亮——完全自绘下 EDIT 自己的选区
+                    // 背景不会显示，用户会觉得「无法选中内容」。
+                    // 失焦时正文用占位灰 #7A7A7A（Xftp 观感：未激活更淡）。
+                    int cellW=pwd?qcDotCellW(h):0;
+                    int x=trc.left;
+                    COLORREF selBg=GetSysColor(COLOR_HIGHLIGHT);
+                    COLORREF selFg=GetSysColor(COLOR_HIGHLIGHTTEXT);
+                    COLORREF idleCol=RGB(0x7A,0x7A,0x7A);
+                    COLORREF textCol=focused?ThemeCol().text:idleCol;
+                    for(size_t i=0,n=wcslen(raw); i<n; ++i){
+                        int cw;
+                        if(pwd) cw=cellW;
+                        else { SIZE sz{}; GetTextExtentPoint32W(mem,&raw[i],1,&sz);
+                               cw=sz.cx>0?sz.cx:1; }
+                        bool inSel=((int)i>=ss && (int)i<se);
+                        RECT cell{x,0,x+cw,ht};
+                        if(inSel){
+                            HBRUSH sb=CreateSolidBrush(selBg);
+                            FillRect(mem,&cell,sb); DeleteObject(sb);
+                        }
+                        SetBkMode(mem,OPAQUE);
+                        SetBkColor(mem,inSel?selBg:ThemeCol().listBg);
+                        if(pwd){
+                            COLORREF dot=inSel?selFg:textCol;
+                            int rad=DPI(2);
+                            int cx=x+(cw-rad*2)/2, cy=ht/2;
+                            if(cx<x) cx=x;
+                            HPEN pen=CreatePen(PS_SOLID,1,dot);
+                            HBRUSH br=CreateSolidBrush(dot);
+                            HPEN op=(HPEN)SelectObject(mem,pen);
+                            HBRUSH ob=(HBRUSH)SelectObject(mem,br);
+                            Ellipse(mem,cx,cy-rad,cx+rad*2,cy+rad);
+                            SelectObject(mem,op); SelectObject(mem,ob);
+                            DeleteObject(pen); DeleteObject(br);
+                        }else{
+                            SetTextColor(mem,inSel?selFg:textCol);
+                            DrawTextW(mem,&raw[i],1,&cell,
+                                DT_SINGLELINE|DT_VCENTER|DT_LEFT|DT_NOPREFIX);
+                        }
+                        x+=cw;
+                    }
+                }
+                SelectObject(mem,of);
+                BitBlt(dc,0,0,w,ht,mem,0,0,SRCCOPY);
+                SelectObject(mem,oldbm); DeleteObject(bm);
+            }
+            DeleteDC(mem);
+        }
+        EndPaint(h,&ps);
+        return 0;
+    }
     if(m==WM_NCPAINT){
         HDC dc=GetWindowDC(h);
         if(dc){
-            bool focused=(GetFocus()==h);
+            bool focused=(GetPropW(h,L"CFFlatFocus")!=nullptr);
             DrawFlatEditBorder(h,dc,focused);
             ReleaseDC(h,dc);
         }
-        // 不调用默认，避免覆盖我们的边框；但仍需处理滚动条区（无滚动条，安全）
+        // 不调用默认，避免覆盖我们的边框；无滚动条，安全
         return 0;
     }
     if(m==WM_SETFOCUS||m==WM_KILLFOCUS){
+        if(m==WM_SETFOCUS) SetPropW(h,L"CFFlatFocus",(HANDLE)1);
+        else RemovePropW(h,L"CFFlatFocus");
         LRESULT r=DefSubclassProc(h,m,wp,lp);
-        // 焦点变化时重绘边框（含非客户区）
-        RECT rc; GetWindowRect(h,&rc);
-        SetWindowPos(h,nullptr,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_FRAMECHANGED|SWP_NOZORDER|SWP_NOACTIVATE);
+        SendMessageW(h,WM_NCPAINT,0,0);
+        QcForceRepaint(h);
+        return r;
+    }
+    if(m==WM_LBUTTONDOWN||m==WM_LBUTTONUP||m==WM_LBUTTONDBLCLK||
+       m==WM_RBUTTONDOWN||m==WM_RBUTTONUP||m==WM_MBUTTONDOWN||m==WM_MBUTTONUP){
+        // EDIT 在鼠标点击时会自行按默认基线画一遍选中文字，与我们的自绘
+        // 垂直位置不同 → 重影。先让它处理选择/光标，再整窗强制重绘覆盖。
+        LRESULT r=DefSubclassProc(h,m,wp,lp);
+        QcForceRepaint(h);
+        return r;
+    }
+    if(m==WM_MOUSEMOVE){
+        bool wasHover=(GetPropW(h,L"CFFlatHover")!=nullptr);
+        if(!wasHover){
+            SetPropW(h,L"CFFlatHover",(HANDLE)1);
+            TRACKMOUSEEVENT tme{sizeof(tme),TME_LEAVE,h,0};
+            TrackMouseEvent(&tme);
+            SendMessageW(h,WM_NCPAINT,0,0);
+        }
+        LRESULT r=DefSubclassProc(h,m,wp,lp);
+        // 按住鼠标拖选文字时同样会触发 EDIT 默认绘制。
+        if(wp&(MK_LBUTTON|MK_RBUTTON|MK_MBUTTON)) QcForceRepaint(h);
+        return r;
+    }
+    if(m==WM_MOUSELEAVE){
+        RemovePropW(h,L"CFFlatHover");
+        SendMessageW(h,WM_NCPAINT,0,0);
+        return 0;
+    }
+    if(qc && m==WM_KEYDOWN && wp==VK_RETURN){
+        // Xftp：快速连接框输入完 IP/账号/密码后按回车即连接。
+        // 单行 EDIT 收到 VK_RETURN 不会向父窗口发命令（无默认按钮），
+        // 这里显式投递 IDC_QC_CONNECT，让三个输入框回车都能触发。
+        PostMessageW(GetParent(h),WM_COMMAND,MAKEWPARAM(IDC_QC_CONNECT,0),0);
+        return 0;   // 吞掉回车，避免 EDIT 发出系统提示音
+    }
+    if(m==WM_CHAR||m==WM_KEYDOWN||m==WM_KEYUP||m==WM_SETTEXT||
+       m==WM_PASTE||m==WM_CUT||m==WM_UNDO||m==WM_CLEAR){
+        // 先让 EDIT 更新内部缓冲，再整窗立即重绘，避免只刷新局部造成残影。
+        LRESULT r=DefSubclassProc(h,m,wp,lp);
+        QcForceRepaint(h);
         return r;
     }
     return DefSubclassProc(h,m,wp,lp);
@@ -4870,6 +5313,7 @@ static void botSyncTabs(HWND h){
     SendMessageW(h,TCM_SETCURSEL,cur,0);
     g_botPage=botDispToContent(cur);
     ShowWindow(g_queue, g_botPage==0?SW_SHOW:SW_HIDE);
+    if (g_qHeader) ShowWindow(g_qHeader, g_botPage==0?SW_SHOW:SW_HIDE);
     ShowWindow(g_log,  g_botPage==1?SW_SHOW:SW_HIDE);
     InvalidateRect(h,nullptr,TRUE);
 }
@@ -4884,8 +5328,9 @@ static int botTabRects(HWND h, RECT* out, int maxn){
         ti.pszText=txt; ti.cchTextMax=64;
         SendMessageW(h,TCM_GETITEMW,i,(LPARAM)&ti);
         SIZE sz; GetTextExtentPoint32W(dc,txt,(int)wcslen(txt),&sz);
-        int tw=sz.cx+DPI(30);
-        out[i]={x,0,x+tw,DPI(22)};
+        // Xftp 底部标签宽度 = 文字宽 + 左右各 8px 内边距（实测「传输」标签 37px）
+        int tw=sz.cx+DPI(16);
+        out[i]={x,0,x+tw,DPI(32)};
         x+=tw;
     }
     SelectObject(dc,old); ReleaseDC(h,dc);
@@ -4897,11 +5342,8 @@ static int botHitTest(HWND h, POINT pt, bool* onClose){
     for(int i=0;i<n;i++){
         if(pt.x>=r[i].left && pt.x<r[i].right && pt.y>=r[i].top && pt.y<r[i].bottom){
             int c=botDispToContent(i);
-            if(onClose){
-                // × sits in the right 16px of the tab, vertically centred.
-                int cx0=r[i].right-DPI(16);
-                *onClose=(pt.x>=cx0 && pt.x<r[i].right);
-            }
+            // Xftp 底部标签没有关闭 ×，因此不存在「点 × 关标签」的热区。
+            if(onClose) *onClose=false;
             return c;
         }
     }
@@ -4937,6 +5379,34 @@ static void botMoveTab(HWND h, int fromContent, int toContent){
 static LRESULT CALLBACK TabSubProc(HWND h,UINT m,WPARAM wp,LPARAM lp,
                                    UINT_PTR idSub, DWORD_PTR ref){
     (void)idSub;(void)ref;
+    if(m==WM_DRAWITEM && g_qHeader && ((DRAWITEMSTRUCT*)lp)->hwndItem==g_qHeader){
+        // 队列列头：#E5E8EF 底、#D3DCE6 下边线、列间 1px #E5E5E5（上下留 4px）。
+        DRAWITEMSTRUCT* ds=(DRAWITEMSTRUCT*)lp;
+        HDC dc=ds->hDC; RECT rc=ds->rcItem;
+        const ThemePal& th=ThemeCol();
+        HBRUSH b=CreateSolidBrush(th.qHeader); FillRect(dc,&rc,b); DeleteObject(b);
+        int x=rc.left;
+        for(int i=0;i<g_colWCount[CLW_QUEUE];++i){
+            LVCOLUMNW col{}; col.mask=LVCF_WIDTH|LVCF_TEXT;
+            wchar_t buf[64]{0}; col.pszText=buf; col.cchTextMax=64;
+            if(!ListView_GetColumn(g_queue,i,&col)) break;
+            int w=col.cx;
+            if(i>0){
+                RECT sep{x-1,rc.top+DPI(4),x,rc.bottom-DPI(4)};
+                HBRUSH sb=CreateSolidBrush(RGB(0xE5,0xE5,0xE5));
+                FillRect(dc,&sep,sb); DeleteObject(sb);
+            }
+            RECT tr{x+DPI(6),rc.top,x+w,rc.bottom};
+            SetBkMode(dc,TRANSPARENT); SetTextColor(dc,th.text);
+            HFONT of=(HFONT)SelectObject(dc,TabFont());
+            DrawTextW(dc,buf,-1,&tr,DT_SINGLELINE|DT_LEFT|DT_VCENTER|DT_NOPREFIX);
+            SelectObject(dc,of);
+            x+=w;
+        }
+        RECT line{rc.left,rc.bottom-1,rc.right,rc.bottom};
+        HBRUSH lb=CreateSolidBrush(th.qHeaderLine); FillRect(dc,&line,lb); DeleteObject(lb);
+        return TRUE;
+    }
     if(m==WM_PAINT){
         // 必须走 BeginPaint/EndPaint：原实现用 GetDC + ValidateRect，DC 未附带
         // 无效区域裁剪，会把整片客户区（含子控件所在位置）刷成浅灰。配合
@@ -4945,12 +5415,22 @@ static LRESULT CALLBACK TabSubProc(HWND h,UINT m,WPARAM wp,LPARAM lp,
         HDC dc=BeginPaint(h,&ps);
         if(dc){
             RECT rc; GetClientRect(h,&rc);
-            const int stripH=DPI(22);            // 仅顶部窄标签条，Xftp 风格
+            const int stripH=DPI(32);            // Xftp 底部标签条 32px（spec §1.3）
             const ThemePal& th=ThemeCol();
-            // 1) 整体浅灰底（标签条下方到队列区的空白）
-            HBRUSH bg=CreateSolidBrush(th.bg);
+            // Xftp 1:1 实测：选中标签 = 灰蓝底 RGB(144,151,156) + 白字，
+            // 未选中标签 = 透明（浅灰底）+ 黑字，**没有关闭 ×**，
+            // 标签条下方是 RGB(229,232,239) 的浅蓝灰面板底。
+            const COLORREF botSelBg = RGB(144,151,156);
+            const COLORREF botSelText = RGB(255,255,255);
+            const COLORREF botPanelBg = RGB(229,232,239);
+            // 1) 标签条下方：浅蓝灰面板底（Xftp 队列区背景）
+            HBRUSH bg=CreateSolidBrush(g_theme==1?th.bg:botPanelBg);
             FillRect(dc,&rc,bg); DeleteObject(bg);
-            // 2) 逐个绘制顶部窄条上的标签
+            // 2) 标签条本身：窗口底色 240 灰
+            RECT strip{rc.left,rc.top,rc.right,stripH};
+            HBRUSH sbr=CreateSolidBrush(th.bg);
+            FillRect(dc,&strip,sbr); DeleteObject(sbr);
+            // 3) 逐个绘制标签
             int cur=(int)SendMessageW(h,TCM_GETCURSEL,0,0);
             HFONT font=UiFont(); HGDIOBJ oldF=SelectObject(dc,font);
             RECT tr[2]; int nn=botTabRects(h,tr,2);
@@ -4960,24 +5440,15 @@ static LRESULT CALLBACK TabSubProc(HWND h,UINT m,WPARAM wp,LPARAM lp,
                 SendMessageW(h,TCM_GETITEMW,i,(LPARAM)&ti);
                 RECT trc=tr[i];
                 bool sel=(i==cur);
-                bool closeHover=(g_tabPressIdx==botDispToContent(i)&&g_tabPressClose);
-                HBRUSH b=CreateSolidBrush(sel?th.tabSel:th.tabBg);
+                HBRUSH b=CreateSolidBrush(sel?botSelBg:th.bg);
                 FillRect(dc,&trc,b); DeleteObject(b);
                 SetBkMode(dc,TRANSPARENT);
-                SetTextColor(dc,sel?th.tabSelText:th.tabText);
-                // 文字左移 8px，给右侧 × 留位
-                RECT textR=trc; textR.right-=DPI(18);
-                DrawTextW(dc,txt,-1,&textR,DT_SINGLELINE|DT_LEFT|DT_VCENTER);
-                // 未选中标签右侧 1px 分隔
-                if(!sel){ RECT sp{trc.right-1,DPI(2),trc.right,stripH-DPI(2)};
+                SetTextColor(dc,sel?botSelText:th.tabText);
+                // 不做右移留位、不画 ×（Xftp 底部标签没有关闭按钮）
+                DrawTextW(dc,txt,-1,&trc,DT_SINGLELINE|DT_LEFT|DT_VCENTER|DT_END_ELLIPSIS);
+                // 未选中标签右侧 1px 分隔（Xftp 两个标签之间有一条浅灰竖线）
+                if(!sel){ RECT sp{trc.right-1,DPI(3),trc.right,stripH-DPI(3)};
                     HBRUSH sb=CreateSolidBrush(th.sep); FillRect(dc,&sp,sb); DeleteObject(sb); }
-                // 关闭 ×：标签右上角 16px 区域
-                int cx=trc.right-DPI(16), cy=(trc.top+trc.bottom)/2;
-                HPEN pen=CreatePen(PS_SOLID,1,sel?th.tabSelText:th.textDim);
-                HGDIOBJ op=SelectObject(dc,pen);
-                MoveToEx(dc,cx+DPI(3),cy-DPI(3),nullptr); LineTo(dc,cx+DPI(10),cy+DPI(4));
-                MoveToEx(dc,cx+DPI(10),cy-DPI(3),nullptr); LineTo(dc,cx+DPI(3),cy+DPI(4));
-                SelectObject(dc,op); DeleteObject(pen);
                 // 拖动指示：目标槽左侧画 2px 蓝竖线
                 if(g_tabDragging && g_tabDragFrom>=0){
                     int targetDisp=botContentToDisp(g_tabDragFrom);
@@ -4998,6 +5469,28 @@ static LRESULT CALLBACK TabSubProc(HWND h,UINT m,WPARAM wp,LPARAM lp,
         HDC dc=(HDC)wp; RECT rc; GetClientRect(h,&rc);
         HBRUSH bg=CreateSolidBrush(ThemeCol().bg);
         FillRect(dc,&rc,bg); DeleteObject(bg);
+        // Xftp 快速连接栏（spec §2.3）：整条底色 #FFFFFF，输入框同样白底、字段间无框。
+        if(g_qcBandRect.bottom>g_qcBandRect.top){
+            RECT qc=rc; IntersectRect(&qc,&qc,&g_qcBandRect);
+            if(!IsRectEmpty(&qc)){
+                HBRUSH wb=CreateSolidBrush(RGB(255,255,255));
+                FillRect(dc,&qc,wb); DeleteObject(wb);
+            }
+        }
+        // Xftp 地址栏底色带：一条贯穿的浅灰带，让地址栏与上方标签行、下方白色
+        // 列表表头区分开（矩形由 layout_ui.inc 计算）。控件绘制在其上。
+        if(g_addrBandRect.bottom>g_addrBandRect.top){
+            IntersectRect(&rc,&rc,&g_addrBandRect);
+            if(!IsRectEmpty(&rc)){
+                HBRUSH ab=CreateSolidBrush(ThemeCol().addrBand);
+                FillRect(dc,&rc,ab); DeleteObject(ab);
+                // Xftp 地址栏上边框 1px #7A7A7A（spec §2.6，实测 y186）。
+                RECT lr{g_addrBandRect.left,g_addrBandRect.top,
+                        g_addrBandRect.right,g_addrBandRect.top+1};
+                HBRUSH sb=CreateSolidBrush(RGB(0x7A,0x7A,0x7A));
+                FillRect(dc,&lr,sb); DeleteObject(sb);
+            }
+        }
         return TRUE;
     }
     if(m==WM_LBUTTONDOWN){
@@ -5040,6 +5533,7 @@ static LRESULT CALLBACK TabSubProc(HWND h,UINT m,WPARAM wp,LPARAM lp,
             if(d>=0){ SendMessageW(h,TCM_SETCURSEL,d,0);
                 g_botPage=g_tabPressIdx;
                 ShowWindow(g_queue,g_botPage==0?SW_SHOW:SW_HIDE);
+                if (g_qHeader) ShowWindow(g_qHeader,g_botPage==0?SW_SHOW:SW_HIDE);
                 ShowWindow(g_log,g_botPage==1?SW_SHOW:SW_HIDE);
                 InvalidateRect(h,nullptr,TRUE);
             }
@@ -5089,6 +5583,26 @@ static const int kDragThreshold=6;      // px of movement before a drag begins
 static LRESULT CALLBACK ListEdgeProc(HWND h,UINT m,WPARAM wp,LPARAM lp,
                                      UINT_PTR idSub, DWORD_PTR ref){
     (void)idSub;(void)ref;
+    // Xftp 悬停行：记录鼠标下的行，仅当行号变化时重绘（避免每帧刷新）。
+    if(m==WM_MOUSEMOVE){
+        // 诊断：无条件整块失效，确认悬停是否触发重绘。
+        InvalidateRect(h,nullptr,FALSE);
+        // 每次进入控件后请求一次 MOUSELEAVE，否则鼠标移出时悬停行不会复位。
+        if(!g_listTracking){
+            TRACKMOUSEEVENT tme{sizeof(tme),TME_LEAVE,h,0};
+            if(TrackMouseEvent(&tme)) g_listTracking=true;
+        }
+        LVHITTESTINFO hi{}; hi.pt={ (short)LOWORD(lp), (short)HIWORD(lp) };
+        ListView_SubItemHitTest(h,&hi);
+        int row=(hi.iItem>=0)?hi.iItem:-1;
+        int* pRow=(h==g_locList)?&g_locHoverRow:&g_remHoverRow;
+        if(*pRow!=row){ *pRow=row; InvalidateRect(h,nullptr,FALSE); }
+    }
+    if(m==WM_MOUSELEAVE){
+        g_listTracking=false;
+        int* pRow=(h==g_locList)?&g_locHoverRow:&g_remHoverRow;
+        if(*pRow!=-1){ *pRow=-1; InvalidateRect(h,nullptr,FALSE); }
+    }
     // I-08: internal pane-to-pane drag detection (press + threshold move).
     if(m==WM_LBUTTONDOWN){
         g_dragArmed=true; g_dragStart.x=(short)LOWORD(lp); g_dragStart.y=(short)HIWORD(lp);
@@ -5165,19 +5679,90 @@ static LRESULT CALLBACK SessTitleProc(HWND h,UINT m,WPARAM wp,LPARAM lp,
     if(m==WM_ERASEBKGND){
         HDC dc=(HDC)wp; RECT rc; GetClientRect(h,&rc);
         const ThemePal& th=ThemeCol();
-        FillRect(dc,&rc,CreateSolidBrush(th.panelBg));
-        // 底部 1px 分隔线
-        HPEN pen=CreatePen(PS_SOLID,1,th.sep);
+        // Xftp 1:1 实测：Session Manager 标题行底色 253，比窗口 240 灰略亮，
+        // 与下方纯白搜索行之间是一条 1px 240 灰分隔线。
+        FillRect(dc,&rc,CreateSolidBrush(g_theme==1?th.panelBg:RGB(253,253,253)));
+        HPEN pen=CreatePen(PS_SOLID,1,g_theme==1?th.sep:RGB(240,240,240));
         HGDIOBJ old=SelectObject(dc,pen);
         MoveToEx(dc,0,rc.bottom-1,nullptr); LineTo(dc,rc.right,rc.bottom-1);
         SelectObject(dc,old); DeleteObject(pen);
+        // Xftp 标题行右端有两个小图标：图钉（pin）和关闭 ×（资源 04_tab_row_zoom
+        // 中 y157..163 可见）。之前完全没有，右侧一片空白，是四处差异之一。
+        if(g_theme!=1){
+            COLORREF ic=RGB(70,70,70);
+            HPEN ip=CreatePen(PS_SOLID,1,ic); HGDIOBJ oip=SelectObject(dc,ip);
+            int cy=(rc.top+rc.bottom)/2;
+            // × ：右侧 14px 处
+            int xr=rc.right-DPI(12);
+            MoveToEx(dc,xr-DPI(3),cy-DPI(3),nullptr); LineTo(dc,xr+DPI(3),cy+DPI(3));
+            MoveToEx(dc,xr-DPI(3),cy+DPI(3),nullptr); LineTo(dc,xr+DPI(3),cy-DPI(3));
+            // 图钉：一个竖杆 + 顶部小方头，位于 × 左侧
+            int xp=xr-DPI(18);
+            MoveToEx(dc,xp,cy-DPI(5),nullptr); LineTo(dc,xp,cy-DPI(1));
+            MoveToEx(dc,xp-DPI(2),cy-DPI(5),nullptr); LineTo(dc,xp,cy-DPI(5));
+            MoveToEx(dc,xp-DPI(2),cy-DPI(5),nullptr); LineTo(dc,xp-DPI(2),cy-DPI(2));
+            MoveToEx(dc,xp-DPI(2),cy-DPI(2),nullptr); LineTo(dc,xp,cy-DPI(2));
+            MoveToEx(dc,xp,cy-DPI(2),nullptr); LineTo(dc,xp,cy+DPI(4));
+            SelectObject(dc,oip); DeleteObject(ip);
+        }
         return TRUE;
+    }
+    if(m==WM_PAINT){
+        // 静态控件默认把文字从左边开始画；Xftp 让 "Session Manager" 靠左但
+        // 右侧留出图钉/× 的位置（约 26px），否则文字会压到这两个图标下面。
+        PAINTSTRUCT ps; HDC dc=BeginPaint(h,&ps);
+        if(dc){
+            RECT rc; GetClientRect(h,&rc);
+            HBRUSH bg=CreateSolidBrush(g_theme==1?ThemeCol().panelBg:RGB(253,253,253));
+            FillRect(dc,&rc,bg); DeleteObject(bg);
+            SetBkMode(dc,TRANSPARENT);
+            SetTextColor(dc,ThemeCol().text);
+            // 标题用 10px em 的 Tahoma（Xftp 实测墨迹 13px，比正文 11px 略窄），
+            // 之前直接用正文 UiFont，墨迹 15px 偏大，和右下标签挤在一起。
+            static HFONT titleFont=nullptr;
+            int th=-DPI(10);
+            if(titleFont && g_fontH!=0){ /* recreate on DPI change */ }
+            if(!titleFont) titleFont=CreateFontW(th,0,0,0,FW_NORMAL,0,0,0,
+                DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY,DEFAULT_PITCH|FF_DONTCARE,L"Tahoma");
+            HGDIOBJ of=SelectObject(dc,titleFont);
+            RECT tr=rc; tr.left+=DPI(4); tr.right-=DPI(28);
+            DrawTextW(dc,L"Session Manager",-1,&tr,DT_SINGLELINE|DT_LEFT|DT_VCENTER|DT_NOPREFIX);
+            if(of) SelectObject(dc,of);
+            // 右端两个小图标：图钉 + 关闭 ×（Xftp 标题行 y157..163 实测）
+            {
+                COLORREF ic=(g_theme==1)?RGB(200,200,200):RGB(70,70,70);
+                HPEN ip=CreatePen(PS_SOLID,1,ic); HGDIOBJ oip=SelectObject(dc,ip);
+                int cy=(rc.top+rc.bottom)/2;
+                int xr=rc.right-DPI(13);
+                MoveToEx(dc,xr-DPI(3),cy-DPI(3),nullptr); LineTo(dc,xr+DPI(3),cy+DPI(3));
+                MoveToEx(dc,xr-DPI(3),cy+DPI(3),nullptr); LineTo(dc,xr+DPI(3),cy-DPI(3));
+                int xp=xr-DPI(19);
+                MoveToEx(dc,xp,cy-DPI(5),nullptr); LineTo(dc,xp,cy+DPI(4));
+                MoveToEx(dc,xp-DPI(2),cy-DPI(5),nullptr); LineTo(dc,xp+DPI(2),cy-DPI(5));
+                MoveToEx(dc,xp-DPI(2),cy-DPI(3),nullptr); LineTo(dc,xp+DPI(2),cy-DPI(3));
+                SelectObject(dc,oip); DeleteObject(ip);
+            }
+            // 底部 1px 分隔线（与下方纯白搜索行分界）
+            HPEN pen=CreatePen(PS_SOLID,1,g_theme==1?ThemeCol().sep:RGB(240,240,240));
+            HGDIOBJ old=SelectObject(dc,pen);
+            MoveToEx(dc,0,rc.bottom-1,nullptr); LineTo(dc,rc.right,rc.bottom-1);
+            SelectObject(dc,old); DeleteObject(pen);
+        }
+        EndPaint(h,&ps);
+        return 0;
     }
     if(m==WM_CTLCOLORSTATIC){
         HDC dc=(HDC)wp;
-        SetTextColor(dc,ThemeCol().textDim);
-        SetBkMode(dc,TRANSPARENT);
-        return (LRESULT)GetStockObject(NULL_BRUSH);
+        // 标题是正常字重的深色文字（30,30,30），不是灰色弱化文字。
+        SetTextColor(dc,ThemeCol().text);
+        // 静态控件用父窗口的 g_themeBrushBg（240 灰）铺底，会把 253 底色盖掉，
+        // 必须在这里换成与标题行一致的 253 画刷（缓存，避免每帧新建 GDI 对象）。
+        static HBRUSH sbLight=nullptr, sbDark=nullptr;
+        if(g_theme==1){ if(!sbDark) sbDark=CreateSolidBrush(ThemeCol().panelBg); SetBkColor(dc,ThemeCol().panelBg); return (LRESULT)sbDark; }
+        if(!sbLight) sbLight=CreateSolidBrush(RGB(253,253,253));
+        SetBkColor(dc,RGB(253,253,253));
+        return (LRESULT)sbLight;
     }
     return DefSubclassProc(h,m,wp,lp);
 }
@@ -5211,6 +5796,9 @@ static void DrawQcBtn(LPDRAWITEMSTRUCT ds){
 }
 // S-09: tab bar support (defined in s09_tabs.inc, included after interact/dragdrop).
 static HWND g_tabBar=nullptr;
+// Xftp 标签栏底部横线：左侧文件面板标签区为 4px #46A7ED，右侧为灰色 #A0A6AA。
+// 分界点由 doLayout 写入（窗口客户区 x 坐标）。
+static int g_tabRuleSplit=-1;
 static int tabBarHeight();
 static void tabBarCreate(HWND hwnd);
 static void tabBarLayout(HWND hwnd,int y,int h,int sx);
@@ -5283,17 +5871,15 @@ static int queueAdd(HWND hwnd,XferDir dir,const std::string& name,
         if(pit!=g_tasks.end()) pit->second.pendingChildren++;
     }
     ReleaseMutex(g_qMutex);
-    // add row (9 columns: name, status, progress, size, local, remote, speed, ETA, elapsed)
+    // add row (7 columns per Xftp 8 original: name/status/progress/size/local/dir/remote)
     // T-14: child rows of a directory transfer are indented by nesting depth.
     int row=LvInsertUtf8(g_queue,name,(LPARAM)t.id,t.indent);
     LvSetUtf8(g_queue,row,QCOL_STATUS,dirText(dir));
     LvSetUtf8(g_queue,row,QCOL_PROGRESS,fmtPct(t));
     LvSetUtf8(g_queue,row,QCOL_SIZE,fmtSize(total));
     LvSetUtf8(g_queue,row,QCOL_LOCAL,local);
+    LvSetUtf8(g_queue,row,QCOL_DIR,dir==XD_UP?"<--":"-->");
     LvSetUtf8(g_queue,row,QCOL_REMOTE,remote);
-    LvSetUtf8(g_queue,row,QCOL_SPEED,"-");
-    LvSetUtf8(g_queue,row,QCOL_ETA,"-");
-    LvSetUtf8(g_queue,row,QCOL_ELAPSED,"-");
     t.queueRow=row;
     WaitForSingleObject(g_qMutex,INFINITE); g_tasks[t.id]=t; ReleaseMutex(g_qMutex);
     dbgLine("queueAdd", "done tid="+std::to_string(t.id)+" row="+std::to_string(row)+" indent="+std::to_string(t.indent)+" dir="+std::to_string((int)t.isDir));
@@ -6401,6 +6987,52 @@ static void showQueueMenu(HWND hwnd){
     DestroyMenu(m);
 }
 
+// 顶层菜单栏自绘（spec §2.1）：Xftp 的菜单栏底色 #F0F0F0、首项文字 x=28、
+// 项间空隙 17px。系统默认菜单带是白色，改主题色刷不到非客户区，故顶层项用
+// MF_OWNERDRAW，弹出菜单仍保留系统原生绘制。
+static std::wstring TopMenuPlain(const std::wstring& s){
+    std::wstring r=s;
+    r.erase(std::remove(r.begin(),r.end(),L'&'),r.end());
+    return r;
+}
+static bool TopMenuMeasure(HWND hwnd,MEASUREITEMSTRUCT* mi){
+    if(!mi||mi->CtlType!=ODT_MENU) return false;
+    std::wstring* sp=TopMenuLabelPtr((void*)mi->itemData);
+    if(!sp) return false;
+    std::wstring t=TopMenuPlain(*sp);
+    HDC dc=GetDC(hwnd);
+    int tw=0;
+    if(dc){
+        HFONT of=(HFONT)SelectObject(dc,UiFont());
+        SIZE sz{}; GetTextExtentPoint32W(dc,t.c_str(),(int)t.size(),&sz);
+        tw=sz.cx; SelectObject(dc,of); ReleaseDC(hwnd,dc);
+    }
+    // Xftp 1:1：菜单文字起点 x=28/81/135/190/245/299。Windows 会在自绘
+    // 项宽之外再加约 15px 默认留白，所以普通项只加 1px；首项额外补 20px
+    // （rc.left=8 → 文字 x=28）。itemID 是内部句柄而非 0，用 label 地址识别。
+    bool first=(sp==&g_topMenuLabels[0]);
+    mi->itemWidth=tw+DPI(first?23:1);
+    mi->itemHeight=DPI(20);
+    return true;
+}
+static bool TopMenuDraw(HWND hwnd,DRAWITEMSTRUCT* ds){
+    if(!ds||ds->CtlType!=ODT_MENU) return false;
+    std::wstring* sp=TopMenuLabelPtr((void*)ds->itemData);
+    if(!sp) return false;
+    HDC dc=ds->hDC; RECT rc=ds->rcItem;
+    bool sel=(ds->itemState&ODS_SELECTED)!=0;
+    COLORREF bg=sel?RGB(0xE5,0xF1,0xFB):ThemeCol().menuBg;
+    HBRUSH br=CreateSolidBrush(bg); FillRect(dc,&rc,br); DeleteObject(br);
+    std::wstring t=TopMenuPlain(*sp);
+    RECT tr=rc; tr.left+=(sp==&g_topMenuLabels[0])?DPI(20):0;
+    SetBkMode(dc,TRANSPARENT);
+    SetTextColor(dc,ThemeCol().text);
+    HFONT of=(HFONT)SelectObject(dc,UiFont());
+    DrawTextW(dc,t.c_str(),(int)t.size(),&tr,DT_SINGLELINE|DT_VCENTER|DT_LEFT|DT_NOPREFIX);
+    SelectObject(dc,of);
+    return true;
+}
+
 static LONG craftSehFilter(EXCEPTION_POINTERS* ep,UINT m,WPARAM wp);
 static LRESULT CALLBACK WndProcInner(HWND hwnd,UINT m,WPARAM wp,LPARAM lp);
 static LRESULT CALLBACK WndProc(HWND hwnd,UINT m,WPARAM wp,LPARAM lp){
@@ -6412,6 +7044,17 @@ static LRESULT CALLBACK WndProc(HWND hwnd,UINT m,WPARAM wp,LPARAM lp){
 }
 static LRESULT CALLBACK WndProcInner(HWND hwnd,UINT m,WPARAM wp,LPARAM lp){
     switch(m){
+        case WM_NCCALCSIZE: {
+            // 把客户区下边界扩到窗口底 8px：窗口最底部不再画任何色带，
+            // 这 8px 由状态栏以 #F0F0F0 填充。若不留这段扩展，Win11 会在
+            // 窗口底边露出 DWM 边框线（用户明确不要最底部横线）。
+            if(wp){
+                LRESULT r=DefWindowProcW(hwnd,m,wp,lp);
+                NCCALCSIZE_PARAMS* p=(NCCALCSIZE_PARAMS*)lp;
+                p->rgrc[0].bottom += DPI(8);
+                return r;
+            }
+            break; }
         case WM_CREATE:
              // S-09: materialise the initial tab before any layout/control code
              // reads the active-tab aliases (g_host/g_localDir/g_ftp ...).
@@ -6443,9 +7086,10 @@ static LRESULT CALLBACK WndProcInner(HWND hwnd,UINT m,WPARAM wp,LPARAM lp){
             // （Linux / 库 / 控制面板 / 此电脑 / 网络），并把现有会话挂到分组下，
             // 使会话栏呈现「≥3 个可展开分组」。保存后 g_folders 非空，下次启动不再重复。
             if (g_folders.empty()) seedXftpSessionTree();
-            // 会话树：填充分组节点 + 会话；默认选中第一个会话并刷新属性表。
+            // 会话树：填充分组节点 + 会话。Xftp 启动时不选中任何具体会话，
+            // 「所有会话」节点处于汇总态，属性表显示 名称/类型/子项目/...。
             sessionTreeBuild();
-            if(!g_sessions.empty()){ sessionSelectIndex(0); sessionPropsFill(0); }
+            sessionPropsFill(-1);
             qcDefSessRefresh();   // S-07: populate the default-session dropdown
             // 输入法：默认启用，保证路径/主机/账号/密码等输入框可正常输入（含中文）。
             // 早期为规避老版系统 IME 钩住控件绘制导致崩溃而整体禁用；现列表已不用
@@ -6468,8 +7112,32 @@ static LRESULT CALLBACK WndProcInner(HWND hwnd,UINT m,WPARAM wp,LPARAM lp){
                 }
                 return 0;
             }
+            if(wp==3){
+                // 拖拽 resize 期间的节流布局：最多 ~25fps，不跟着每个
+                // WM_SIZE 逐像素重排全部子控件（那样会明显卡顿）。
+                KillTimer(hwnd,3);
+                doLayout(hwnd);
+                InvalidateRect(hwnd,nullptr,FALSE);
+                return 0;
+            }
             break;
-        case WM_SIZE: doLayout(hwnd); return 0;
+        case WM_ENTERSIZEMOVE:
+            g_inResizeMove=true;
+            return 0;
+        case WM_EXITSIZEMOVE:
+            g_inResizeMove=false;
+            KillTimer(hwnd,3);
+            doLayout(hwnd);                 // 松手后做一次完整布局
+            InvalidateRect(hwnd,nullptr,FALSE);
+            return 0;
+        case WM_SIZE:
+            if(g_inResizeMove){
+                // 拖动中只安排一次延迟布局 + 让父窗口背景跟上，避免卡顿。
+                SetTimer(hwnd,3,40,nullptr);
+                InvalidateRect(hwnd,nullptr,FALSE);
+                return 0;
+            }
+            doLayout(hwnd); return 0;
         case WM_DPICHANGED: {
             // V-07: Per-Monitor DPI 变化——更新缩放因子、重建字体、按系统建议
             // 矩形调整窗口，再重新布局全部子控件。
@@ -6489,10 +7157,13 @@ static LRESULT CALLBACK WndProcInner(HWND hwnd,UINT m,WPARAM wp,LPARAM lp){
             return 0;
         }
         case WM_MEASUREITEM: {
-            // Owner-draw 工具栏按钮的固定尺寸。
             MEASUREITEMSTRUCT* mi=(MEASUREITEMSTRUCT*)lp;
-            if(mi && mi->CtlType==ODT_BUTTON){ mi->itemWidth=DPI(84); mi->itemHeight=DPI(26); return TRUE; }
-            // (file panes are CustomDraw now; no ODT_LISTVIEW row metrics)
+            if(!mi) break;
+            // 顶层菜单栏（spec §2.1）与本地路径下拉共用 ODT_MENU，按 itemData 区分。
+            if(TopMenuMeasure(hwnd,mi)) return TRUE;
+            if(mi->CtlType==ODT_MENU){ localDropMeasureItem(hwnd,mi); return TRUE; }
+            // Owner-draw 工具栏按钮的固定尺寸。
+            if(mi->CtlType==ODT_BUTTON){ mi->itemWidth=DPI(84); mi->itemHeight=DPI(26); return TRUE; }
             break; }
         case WM_DRAWITEM: {
             DRAWITEMSTRUCT* ds=(DRAWITEMSTRUCT*)lp;
@@ -6514,6 +7185,9 @@ static LRESULT CALLBACK WndProcInner(HWND hwnd,UINT m,WPARAM wp,LPARAM lp){
                 if(ds->hwndItem==g_qcBtn){ DrawQcBtn(ds); return TRUE; }
                 DrawAddrBtn(ds); return TRUE;   // address-bar up/refresh/browse/history
             }
+            // 顶层菜单栏 / 本地路径下拉：两者都是 ODT_MENU，按 itemData 区分。
+            if(ds && TopMenuDraw(hwnd,ds)) return TRUE;
+            if(ds && ds->CtlType==ODT_MENU){ localDropDrawItem(hwnd,ds); return TRUE; }
             // Session tree is a native TreeView; no owner-draw path needed.
 
             // 文件列表 owner-draw：本地/远程
@@ -6529,7 +7203,29 @@ static LRESULT CALLBACK WndProcInner(HWND hwnd,UINT m,WPARAM wp,LPARAM lp){
             HDC dc=(HDC)wp;
             if(dc){
                 const ThemePal& th=ThemeCol();
+                // 注：占位灰字已改为在 FlatEditProc 的 WM_PAINT 里自绘并垂直居中，
+                // 不再放进控件正文，故此处无需再按文本判断 placeholder 颜色。
                 SetTextColor(dc,th.text);
+                // 地址栏路径框：Xftp 实测为纯白底，坐在 #F0F0F0 底色带上。
+                // 之前误用 #E5E8EF 让路径框发蓝灰，与基准图不符（spec §2.6）。
+                if(m==WM_CTLCOLOREDIT && ((HWND)lp==g_locPath||(HWND)lp==g_remPath)){
+                    static HBRUSH abLight=nullptr, abDark=nullptr;
+                    COLORREF ac=(g_theme==1)?th.addrBand:th.listBg;
+                    SetBkColor(dc,ac);
+                    HBRUSH& aref=(g_theme==1)?abDark:abLight;
+                    if(!aref) aref=CreateSolidBrush(ac);
+                    return (LRESULT)aref;
+                }
+                // Session Manager 标题行底色 253（Xftp 比 240 灰略亮）；其它静态控件仍用 bg。
+                bool titleBand=(m==WM_CTLCOLORSTATIC && (HWND)lp==g_sessTitle);
+                if(titleBand){
+                    static HBRUSH tbLight=nullptr, tbDark=nullptr;
+                    COLORREF tc=(g_theme==1)?th.panelBg:RGB(253,253,253);
+                    SetBkColor(dc,tc);
+                    HBRUSH& ref=(g_theme==1)?tbDark:tbLight;
+                    if(!ref) ref=CreateSolidBrush(tc);
+                    return (LRESULT)ref;
+                }
                 SetBkColor(dc,(m==WM_CTLCOLORSTATIC)?th.bg:th.listBg);
                 SetBkMode(dc,OPAQUE);
                 HBRUSH br=(m==WM_CTLCOLORSTATIC)?g_themeBrushBg:
@@ -6548,36 +7244,28 @@ static LRESULT CALLBACK WndProcInner(HWND hwnd,UINT m,WPARAM wp,LPARAM lp){
             if(id==ID_SESSION_SEARCH&&HIWORD(wp)==EN_CHANGE){
                 wchar_t b[256]; GetWindowTextW(g_sessSearchCtl,b,256);
                 std::wstring t=b;
-                if(t==W(S_SESS_SEARCH)) t.clear();   // placeholder text
                 if(t!=g_sessFilter){ g_sessFilter=t; refreshSessionList(sessionSelIndex()); }
-                return 0;
-            }
-            if(id==ID_SESSION_SEARCH&&HIWORD(wp)==EN_SETFOCUS){
-                wchar_t b[256]; GetWindowTextW(g_sessSearchCtl,b,256);
-                if(std::wstring(b)==W(S_SESS_SEARCH)) SetWindowTextW(g_sessSearchCtl,L"");
                 return 0;
             }
             if(id==IDC_QC_HOST||id==IDC_QC_USER||id==IDC_QC_PASS){
                 HWND hc=(HWND)lp;
-                // 密码框动态掩码：聚焦输入时开启 ES_PASSWORD，失焦且为空时关闭以显示占位文字。
-                if(id==IDC_QC_PASS&&HIWORD(wp)==EN_SETFOCUS){
-                    SetWindowLongPtrW(hc,GWL_STYLE,GetWindowLongPtrW(hc,GWL_STYLE)|ES_PASSWORD);
-                }
-                // Clear the localized placeholder text on first focus (EN_SETFOCUS
-                // carries the control id in LOWORD(wp) for these single edits).
-                if(HIWORD(wp)==EN_SETFOCUS){
-                    wchar_t t[64]; GetWindowTextW(hc,t,64);
-                    const wchar_t* ph = (id==IDC_QC_HOST?W(S_QC_HOST).c_str():
-                                         id==IDC_QC_USER?W(S_QC_USER).c_str():W(S_QC_PASS).c_str());
-                    if(wcscmp(t,ph)==0) SetWindowTextW(hc,L"");
-                }
-                // 失焦：密码框若为空，关闭掩码并恢复占位文字。
+                // 占位文字已改为自绘（控件正文始终是用户真实输入，见 FlatEditProc），
+                // 因此聚焦/失焦都不再需要按 placeholder 文本清空或回填正文。
+                // 密码框仅在「已输入真实内容」时上掩码，绝不把占位灰字涂成点。
                 if(id==IDC_QC_PASS&&HIWORD(wp)==EN_KILLFOCUS){
-                    wchar_t t[64]; GetWindowTextW(hc,t,64);
-                    if(t[0]==0){
-                        SetWindowLongPtrW(hc,GWL_STYLE,GetWindowLongPtrW(hc,GWL_STYLE)&~ES_PASSWORD);
-                        SetWindowTextW(hc,W(S_QC_PASS).c_str());
+                    wchar_t b[256]={0}; GetWindowTextW(hc,b,256);
+                    LONG st=GetWindowLongPtrW(hc,GWL_STYLE);
+                    if(b[0]==0) SetWindowLongPtrW(hc,GWL_STYLE,st&~ES_PASSWORD); // 空则解除掩码
+                    InvalidateRect(hc,nullptr,TRUE);
+                }
+                if(HIWORD(wp)==EN_CHANGE){
+                    if(id==IDC_QC_PASS){
+                        wchar_t b[256]={0}; GetWindowTextW(hc,b,256);
+                        LONG st=GetWindowLongPtrW(hc,GWL_STYLE);
+                        // 有真实内容才上掩码
+                        if(b[0]!=0) SetWindowLongPtrW(hc,GWL_STYLE,st|ES_PASSWORD);
                     }
+                    InvalidateRect(hc,nullptr,TRUE);
                 }
                 return 0;
             }
@@ -6602,14 +7290,11 @@ static LRESULT CALLBACK WndProcInner(HWND hwnd,UINT m,WPARAM wp,LPARAM lp){
                 std::string host=readQc(qcHost?qcHost:g_qcHost);
                 std::string user=readQc(qcUser?qcUser:g_qcUser); if(user.empty()) user="anonymous";
                 std::string pass=readQc(qcPass?qcPass:g_qcPass);
-                // 密码框带 ES_PASSWORD，占位文字「密码」会被渲染成掩码点。若用户未清空
-                // 占位直接连接，会把「密码」二字当真密码发出，需识别并按空处理。
-                if(pass==L(S_QC_PASS)) pass.clear();
                 dbgLine("QC","host=["+host+"] user=["+user+"] qcHostPtr="+std::to_string((long long)(uintptr_t)qcHost));
                 int pi=(int)SendMessageW(qcProto?qcProto:g_qcProto,CB_GETCURSEL,0,0); if(pi<0) pi=0;
                 const char* protos[]={"FTP","SFTP","FTPS","FTPES","WEBDAV","WEBDAVS"};
                 std::string proto=protos[pi];
-                if(host.empty()||host==L(S_QC_HOST)){ MessageBoxW(hwnd, DW(DK_HOST).c_str(), L"craftFtp", MB_ICONWARNING); return 0; }
+                if(host.empty()){ MessageBoxW(hwnd, DW(DK_HOST).c_str(), L"craftFtp", MB_ICONWARNING); return 0; }
                 // Accept "host:port" in the quick-connect field (Xftp allows it);
                 // otherwise fall back to the protocol's well-known port.
                 int port = proto=="SFTP" ? 22 : (proto=="FTPS" ? 990 : (proto=="WEBDAV" ? 80 : (proto=="WEBDAVS" ? 443 : 21)));
@@ -6635,9 +7320,13 @@ static LRESULT CALLBACK WndProcInner(HWND hwnd,UINT m,WPARAM wp,LPARAM lp){
             // L-06 address-bar buttons
             if(id==IDC_LOCUP){ navLocal(hwnd,localParent(g_localDir)); return 0; }
             if(id==IDC_LOCREFRESH){ refreshLocal(); return 0; }
+            // Xftp 前进/后退
+            if(id==IDC_LOCBACK){ goLocalBack(hwnd); return 0; }
+            if(id==IDC_LOCFWD){ goLocalFwd(hwnd); return 0; }
+            if(id==IDC_REMBACK){ goRemBack(hwnd); return 0; }
+            if(id==IDC_REMFWD){ goRemFwd(hwnd); return 0; }
             if(id==IDC_REMUP){ if(isConn()) navRemote(hwnd,remoteParent(g_remoteDir)); return 0; }
             if(id==IDC_REMREFRESH){ if(isConn()) enqueue(WC_LIST_REMOTE); return 0; }
-            if(id==IDC_REMHIST){ showRemoteHistory(hwnd); return 0; }
             if(id==ID_SESSION_LIST&&HIWORD(wp)==LBN_DBLCLK){
                 // TreeView double-click arrives as WM_NOTIFY; kept for safety.
                 sessionConnect(sessionSelIndex());
@@ -6649,33 +7338,41 @@ static LRESULT CALLBACK WndProcInner(HWND hwnd,UINT m,WPARAM wp,LPARAM lp){
                 else { g_remoteDir=b; if(isConn()) enqueue(WC_LIST_REMOTE); }
                 return 0;
             }
-            // 本地"浏览"按钮：打开系统目录选择对话框，选中后切换本地目录
-            if(id==IDC_BROWSE){
-                BROWSEINFOW bi={};
-                wchar_t sel[MAX_PATH];
-                bi.hwndOwner=hwnd;
-                bi.lpszTitle=L"选择本地目录";
-                bi.ulFlags=BIF_RETURNONLYFSDIRS|BIF_NEWDIALOGSTYLE|BIF_EDITBOX;
-                // 初始目录定位到当前 g_localDir
-                LPITEMIDLIST pidlInit=ILCreateFromPathW(utf8ToWide(g_localDir).c_str());
-                if(pidlInit){ bi.pidlRoot=pidlInit; }
-                LPITEMIDLIST pidl=SHBrowseForFolderW(&bi);
-                if(pidlInit) ILFree(pidlInit);
-                if(pidl){
-                    if(SHGetPathFromIDListW(pidl,sel)){
-                        g_localDir=wideToUtf8(sel);
-                        SetWindowTextW(g_locPath,utf8ToWide(g_localDir).c_str());
-                        refreshLocal();
-                        logLine(std::string(L(S_LOG_LOCALSWITCH))+g_localDir);
-                    }
-                    ILFree(pidl);
-                }
-                return 0;
-            }
+            // 路径栏下拉：本地=Explorer 快捷位置，远程=上级+同级
+            if(id==IDC_LOCDROP){ showLocalDrop(hwnd); return 0; }
+            if(id==IDC_REMDROP){ showRemoteDrop(hwnd); return 0; }
             break;
         }
         case WM_NOTIFY: {
             NMHDR* nm=(NMHDR*)lp;
+            // 队列列头：Xftp 实测 #E5E8EF 底 + #D3DCE6 下边线，系统 ListView
+            // 表头默认是白色，这里在 Header 的 custom-draw 阶段直接接管绘制。
+            if(nm->code==NM_CUSTOMDRAW && g_queue && nm->hwndFrom==ListView_GetHeader(g_queue)){
+                NMCUSTOMDRAW* cd=(NMCUSTOMDRAW*)nm;
+                if(cd->dwDrawStage==CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW|CDRF_NOTIFYPOSTPAINT;
+                if(cd->dwDrawStage==CDDS_ITEMPREPAINT){
+                    HDC dc=cd->hdc; RECT rc=cd->rc;
+                    HBRUSH b=CreateSolidBrush(ThemeCol().qHeader);
+                    FillRect(dc,&rc,b); DeleteObject(b);
+                    HDITEMW hi{}; hi.mask=HDI_TEXT;
+                    wchar_t buf[80]{0}; hi.pszText=buf; hi.cchTextMax=80;
+                    SendMessageW(nm->hwndFrom,HDM_GETITEMW,(WPARAM)cd->dwItemSpec,(LPARAM)&hi);
+                    RECT tr=rc; tr.left+=DPI(6);
+                    SetBkMode(dc,TRANSPARENT);
+                    SetTextColor(dc,ThemeCol().text);
+                    HFONT of=(HFONT)SelectObject(dc,TabFont());
+                    DrawTextW(dc,buf,-1,&tr,DT_SINGLELINE|DT_LEFT|DT_VCENTER|DT_NOPREFIX);
+                    SelectObject(dc,of);
+                    return CDRF_SKIPDEFAULT;
+                }
+                if(cd->dwDrawStage==CDDS_POSTPAINT){
+                    RECT rc=cd->rc;
+                    RECT line{rc.left,rc.bottom-1,rc.right,rc.bottom};
+                    HBRUSH b=CreateSolidBrush(ThemeCol().qHeaderLine);
+                    FillRect(cd->hdc,&line,b); DeleteObject(b);
+                    return CDRF_DODEFAULT;
+                }
+            }
             if(nm->idFrom==ID_SESSION_LIST&&nm->hwndFrom==g_sess){
                 if(nm->code==TVN_SELCHANGEDW||nm->code==TVN_SELCHANGEDA){
                     // L-02: selection drives the property table. A folder node
@@ -6713,6 +7410,7 @@ static LRESULT CALLBACK WndProcInner(HWND hwnd,UINT m,WPARAM wp,LPARAM lp){
                 int content=botDispToContent(disp);
                 if(content>=0){ g_botPage=content;
                     ShowWindow(g_queue,g_botPage==0?SW_SHOW:SW_HIDE);
+                if (g_qHeader) ShowWindow(g_qHeader,g_botPage==0?SW_SHOW:SW_HIDE);
                     ShowWindow(g_log,g_botPage==1?SW_SHOW:SW_HIDE);
                 }
                 return 0;
@@ -6727,13 +7425,149 @@ static LRESULT CALLBACK WndProcInner(HWND hwnd,UINT m,WPARAM wp,LPARAM lp){
                     NMLVCUSTOMDRAW* pcd=(NMLVCUSTOMDRAW*)nm;
                     DWORD st=pcd->nmcd.dwDrawStage;
                     if(st==CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
+                    if(st==CDDS_ITEMPREPAINT){
+                        // 系统视觉主题会忽略 clrTextBk（悬停/选中被默认蓝覆盖），
+                        // 因此在 item 阶段完全接管：SKIPDEFAULT + 自己画底色/图标/文字。
+                        DWORD idx=(DWORD)pcd->nmcd.dwItemSpec;
+                        const ThemePal& th=ThemeCol();
+                        HWND lv=nm->hwndFrom;
+                        int hoverRow=(lv==g_locList)?g_locHoverRow:g_remHoverRow;
+                        bool sel=ListView_GetItemState(lv,(int)idx,LVIS_SELECTED)!=0;
+                        COLORREF bg;
+                        if(g_theme==1) bg=sel?th.listSel:((idx%2==1)?th.listAlt:th.listBg);
+                        else if(sel) bg=RGB(205,232,255);
+                        // Xftp 1:1 悬停行底 #EBF4FE（spec §2.7 实测）
+                        else if((int)idx==hoverRow) bg=th.listHover;
+                        else bg=RGB(255,255,255);
+                        HDC dc=pcd->nmcd.hdc;
+                        RECT rc=pcd->nmcd.rc;
+                        SetBkMode(dc,TRANSPARENT);
+                        SetTextColor(dc,th.text);
+                        // 1) 整行底色
+                        { HBRUSH b=CreateSolidBrush(bg); FillRect(dc,&rc,b); DeleteObject(b); }
+                        // 2) 逐列绘制图标与文字（按当前显示顺序，支持拖动重排）
+                        int li=(lv==g_locList)?CLW_LOC:CLW_REM;
+                        int ncols=g_colWCount[li];
+                        HFONT of=(HFONT)SendMessageW(lv,WM_GETFONT,0,0);
+                        HFONT pof=(HFONT)SelectObject(dc,of);
+                        for(int s2=0;s2<ncols;++s2){
+                            // P1: resolve the data-column index once. Dragging a header
+                            // reorders only the DISPLAY order; ListView subitem indices stay
+                            // the data index, so both the rect and the text must use it (the
+                            // old code passed the display position to GetSubItemRect).
+                            int col=(s2>=0&&s2<12)?g_colOrder[li][s2]:s2;
+                            RECT cr; cr.top=rc.top; cr.bottom=rc.bottom;
+                            if(!ListView_GetSubItemRect(lv,(int)idx,col,LVIR_BOUNDS,&cr))
+                                cr.left=cr.right=0;
+                            // LVIR_BOUNDS on subitem 0 returns the whole row; clamp it to the
+                            // name column width so the text does not bleed across columns.
+                            if(col==0 && cr.right>cr.left){
+                                int cw=ListView_GetColumnWidth(lv,0);
+                                if(cw>0) cr.right=cr.left+cw;
+                            }
+                            if(cr.right<=cr.left) continue;
+                            // 图标只在名称列（数据索引 0）画
+                            if(col==0){
+                                LVITEMW ii{}; ii.mask=LVIF_IMAGE|LVIF_PARAM;
+                                ii.iItem=(int)idx; ii.iSubItem=0;
+                                ListView_GetItem(lv,&ii);
+                                HIMAGELIST il=ListView_GetImageList(lv,LVSIL_SMALL);
+                                if(il && ii.iImage>=0){
+                                    ImageList_Draw(il,ii.iImage,dc,
+                                        cr.left+DPI(2),cr.top+((cr.bottom-cr.top)-DPI(16))/2,
+                                        ILD_TRANSPARENT);
+                                }
+                            }
+                            WCHAR buf[512]; buf[0]=0;
+                            ListView_GetItemText(lv,(int)idx,g_colOrder[li][s2],buf,512);
+                            RECT tr=cr; tr.left+=DPI(20); tr.right-=DPI(4);
+                            DrawTextW(dc,buf,-1,&tr,DT_SINGLELINE|DT_VCENTER|
+                                DT_END_ELLIPSIS|DT_NOPREFIX);
+                        }
+                        SelectObject(dc,pof);
+                        return CDRF_SKIPDEFAULT;
+                    }
+                    if(st==(CDDS_ITEMPREPAINT|CDDS_SUBITEM)){
+                        DWORD idx=(DWORD)pcd->nmcd.dwItemSpec;
+                        const ThemePal& th=ThemeCol();
+                        // Xftp 1:1 实测：悬停行底色 #F0F0F0（240,240,240），
+                        // 选中行底色 #CDE8FF（205,232,255）；两者都带 1px 虚线焦点框。
+                        // 之前只有隔行浅灰，悬停完全没反馈、选中色也偏淡。
+                        int hoverRow=(nm->hwndFrom==g_locList)?g_locHoverRow:g_remHoverRow;
+                        bool sel=ListView_GetItemState(nm->hwndFrom,(int)idx,LVIS_SELECTED)!=0;
+                        (void)hoverRow;(void)sel;
+                        if(g_theme==1) pcd->clrTextBk=(idx%2==1)?th.listAlt:th.listBg;
+                        else pcd->clrTextBk=RGB(255,255,255);
+                        pcd->clrText=th.text;
+                    }
+                    // 选中行的 1px 虚线焦点框：在整行绘制完成后画，nmcd.rc 已是
+                    // 该行的设备坐标矩形，直接用它即可（Xftp 的选中行外侧虚线）。
+                    if(st==CDDS_ITEMPOSTPAINT){
+                        DWORD idx=(DWORD)pcd->nmcd.dwItemSpec;
+                        if(ListView_GetItemState(nm->hwndFrom,(int)idx,LVIS_SELECTED)!=0){
+                            RECT full=pcd->nmcd.rc;
+                            full.left+=1; full.top+=1; full.right-=1; full.bottom-=1;
+                            DrawFocusRect(pcd->nmcd.hdc,&full);
+                        }
+                        return CDRF_DODEFAULT;
+                    }
+                }
+                // 传输队列：进度列画真实蓝条 + 灰轨道（Xftp 1:1）。
+                // 实测：进度条填充 RGB(0,138,225)，轨道 RGB(229,229,229)，
+                // 条高 18px 居中于行；文字（如 32%）画在条左。
+                if(nm->hwndFrom==g_queue){
+                    NMLVCUSTOMDRAW* pcd=(NMLVCUSTOMDRAW*)nm;
+                    DWORD st=pcd->nmcd.dwDrawStage;
+                    if(st==CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
                     if(st==CDDS_ITEMPREPAINT) return CDRF_NOTIFYSUBITEMDRAW;
                     if(st==(CDDS_ITEMPREPAINT|CDDS_SUBITEM)){
                         DWORD idx=(DWORD)pcd->nmcd.dwItemSpec;
                         const ThemePal& th=ThemeCol();
-                        pcd->clrTextBk=(idx%2==1)?th.listAlt:th.listBg;
+                        int disp=pcd->iSubItem;
+                        int real=(disp>=0&&disp<12)?g_colOrder[CLW_QUEUE][disp]:disp;
                         pcd->clrText=th.text;
+                        if(real==QCOL_PROGRESS){
+                            // 只取百分比数字绘制进度条；非"NN%"文本走默认绘制
+                            WCHAR buf[64]; buf[0]=0;
+                            ListView_GetItemText(g_queue,(int)idx,QCOL_PROGRESS,buf,64);
+                            int pct=-1; wchar_t* pe=nullptr;
+                            long v=wcstol(buf,&pe,10);
+                            if(pe&&pe!=buf&&*pe==L'%') pct=(int)v;
+                            if(pct>=0){
+                                RECT cr; cr.top=pcd->nmcd.rc.top; cr.bottom=pcd->nmcd.rc.bottom;
+                                ListView_GetSubItemRect(g_queue,(int)idx,disp,LVIR_BOUNDS,&cr);
+                                HDC dc=pcd->nmcd.hdc;
+                                HFONT of=(HFONT)SendMessageW(g_queue,WM_GETFONT,0,0);
+                                HFONT pof=(HFONT)SelectObject(dc,of);
+                                SetBkMode(dc,TRANSPARENT);
+                                SetTextColor(dc,th.text);
+                                RECT tr=cr; tr.left+=DPI(4); tr.right=tr.left+DPI(34);
+                                WCHAR tb[16]; swprintf(tb,16,L"%d%%",pct);
+                                DrawTextW(dc,tb,-1,&tr,DT_SINGLELINE|DT_VCENTER|DT_NOPREFIX);
+                                // 进度条轨道
+                                int bh=DPI(9);
+                                RECT bar{tr.right+DPI(6),(cr.top+cr.bottom)/2-bh/2,
+                                         cr.right-DPI(6),(cr.top+cr.bottom)/2+bh/2};
+                                if(bar.right>bar.left){
+                                    HBRUSH track=CreateSolidBrush(RGB(229,229,229));
+                                    HBRUSH fill=CreateSolidBrush(RGB(0,138,225));
+                                    RECT frc=bar;
+                                    FillRect(dc,&bar,track);                 // 灰轨道
+                                    int fw=(int)((bar.right-bar.left)*pct/100);
+                                    if(fw>0){ frc.right=bar.left+fw; FillRect(dc,&frc,fill); }
+                                    DeleteObject(track); DeleteObject(fill);
+                                    // 1px 外框（Xftp 进度条细灰边）
+                                    HBRUSH edge=CreateSolidBrush(RGB(200,200,200));
+                                    FrameRect(dc,&bar,edge);
+                                    DeleteObject(edge);
+                                }
+                                SelectObject(dc,pof);
+                                return CDRF_SKIPDEFAULT;
+                            }
+                        }
+                        return CDRF_DODEFAULT;
                     }
+                    return CDRF_DODEFAULT;
                 }
                 return CDRF_DODEFAULT;
             }
@@ -6797,6 +7631,8 @@ static LRESULT CALLBACK WndProcInner(HWND hwnd,UINT m,WPARAM wp,LPARAM lp){
             }
             if(nm->idFrom==ID_REMOTE_LIST&&nm->code==NM_DBLCLK){
                 int i=ListView_GetNextItem(g_remList,-1,LVNI_SELECTED);
+                { std::string n0=(i>=0)?LvGetUtf8(g_remList,i,0):std::string("<none>");
+                  dbgLine("remDbl",std::string("idx=")+std::to_string(i)+" name="+n0); }
                 if(i>=0){ std::string n=LvGetUtf8(g_remList,i,0);
                     FileInfo fi; parseListLine(n,fi);
                     if(fi.isDir){ g_remoteDir=remoteJoin(g_remoteDir,n); SetWindowTextW(g_remPath,utf8ToWide(g_remoteDir).c_str()); enqueue(WC_LIST_REMOTE); }
@@ -6916,6 +7752,10 @@ static LRESULT CALLBACK WndProcInner(HWND hwnd,UINT m,WPARAM wp,LPARAM lp){
             // "文件: N 文件夹: M | <total size>" (Xftp-style directory statistics).
             if(side==1){
                 populateListView(g_remList,g_remoteList);
+                // 缓存本次列出的目录内容，供路径栏下拉取「同级」目录。
+                { std::string d=g_remoteDir; if(d.empty()) d="/";
+                  while(d.size()>1 && d[d.size()-1]=='/') d.erase(d.size()-1);
+                  g_remoteListCache[d]=g_remoteList; }
                 updateStatus(g_status,"",g_remoteList);
             } else {
                 populateListView(g_locList,g_localList);
@@ -7049,7 +7889,10 @@ static LRESULT CALLBACK WndProcInner(HWND hwnd,UINT m,WPARAM wp,LPARAM lp){
                     }
                     if(editorLaunched){
                         logLine("Editing: "+g_edit.fileName);
-                        CreateThread(nullptr,0,editWatchThread,nullptr,0,nullptr);
+                        {   // P1: close the handle; editWatchThread runs detached
+                            HANDLE th=CreateThread(nullptr,0,editWatchThread,nullptr,0,nullptr);
+                            if(th) CloseHandle(th);
+                        }
                     } else {
                         MessageBoxW(g_mainHwnd, DW(DK_EDITOR_OPEN).c_str(), L"craftFtp", MB_ICONERROR);
                         g_edit.active=false;
@@ -7261,7 +8104,7 @@ static LRESULT CALLBACK WndProcInner(HWND hwnd,UINT m,WPARAM wp,LPARAM lp){
             InterlockedExchange(&g_exiting,1);   // T-08: unblock a worker waiting on a conflict prompt
             thumbShutdown();                     // P-02: stop the background thumbnail decoder
             unregisterDropTargets();             // I-08: revoke OLE drop targets before controls die
-            KillTimer(hwnd,1); KillTimer(hwnd,2);
+            KillTimer(hwnd,1); KillTimer(hwnd,2); KillTimer(hwnd,3);
             SetEvent(g_cflAnsReady);
             enqueue(WC_QUIT);
             if(g_worker){ ResumeThread(g_worker); WaitForSingleObject(g_worker,2000); CloseHandle(g_worker); g_worker=nullptr; }
@@ -7574,6 +8417,7 @@ int WINAPI WinMain(HINSTANCE hInst,HINSTANCE,LPSTR,int nShow){
     if(!g_langFromIni) g_lang=DetectSystemLang();
     g_qMutex=CreateMutexA(nullptr,FALSE,nullptr);
     InitializeCriticalSection(&g_xferCs);   // T-04 transfer pool
+    cancelInit();                           // P0: transfer-cancellation socket registry
     // PIXEL-GAP 修复：ApplyThumbMode() 在 px==0（默认非缩略图模式）时也会调用
     // thumbInvalidate()，而 g_thumbCs 过去只在 thumbEnsure()（仅 px>0 路径）里
     // 初始化，导致首次进入 else 分支时使用未初始化的临界区（未定义行为，被
@@ -7635,7 +8479,24 @@ int WINAPI WinMain(HINSTANCE hInst,HINSTANCE,LPSTR,int nShow){
     MSG msg;
     while(GetMessageW(&msg,nullptr,0,0)>0){
         // Accelerators must be translated against the window that owns the menu.
-        if(accel && TranslateAcceleratorW(hwnd,accel,&msg)) continue;
+        // BUT: the accelerator table maps VK_DELETE->IDM_DELETE and
+        // VK_BACK->IDM_PARENT. Translating those while focus is in a text
+        // control steals the keys before the EDIT sees WM_KEYDOWN, so
+        // Backspace/Delete appear to "not work" in quick-connect fields.
+        // Let text controls handle all keys natively (copy/paste/select-all
+        // are native EDIT commands too); accelerators stay active elsewhere.
+        bool inText=false;
+        if(msg.message==WM_KEYDOWN || msg.message==WM_SYSKEYDOWN ||
+           msg.message==WM_KEYUP   || msg.message==WM_SYSKEYUP){
+            HWND f=GetFocus();
+            if(!f) f=msg.hwnd;
+            if(f){
+                wchar_t cls[64]={0};
+                GetClassNameW(f,cls,64);
+                inText=(_wcsicmp(cls,L"Edit")==0)||(_wcsicmp(cls,L"ComboBox")==0);
+            }
+        }
+        if(accel && !inText && TranslateAcceleratorW(hwnd,accel,&msg)) continue;
         TranslateMessage(&msg); DispatchMessageW(&msg);
     }
     dbgLine("WinMain","message loop exited (WM_QUIT received)");

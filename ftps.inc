@@ -480,8 +480,15 @@ struct TlsChannel {
             size_t keep = 0;
             for (int i = 0; i < 4; ++i)
                 if (sb[i].BufferType == SECBUFFER_EXTRA && sb[i].cbBuffer) keep = sb[i].cbBuffer;
+            // Schannel overwrites sb[0].pvBuffer in place with the plaintext of the
+            // record(s) it just consumed. The tail `keep` bytes are ciphertext Schannel
+            // could not yet consume (EXTRA) and must stay in `raw`. Everything before
+            // that tail is now plaintext and must be delivered to the caller.
+            size_t plainBytes = (size_t)sb[0].cbBuffer - keep;
+            if (plainBytes) plain.append(buf.data(), plainBytes);
             raw.erase(0, raw.size() - keep);
             if (ss == SEC_E_INCOMPLETE_MESSAGE) {
+                // Not enough ciphertext for even one record; read more and retry.
                 char b[16384];
                 int n = readRaw(b, sizeof(b));
                 if (n <= 0) { dbgLine("TLS-Decrypt","incomplete and peer closed"); return -1; }
@@ -489,6 +496,10 @@ struct TlsChannel {
                 continue;
             }
             if (ss == SEC_I_CONTEXT_EXPIRED) return -1;
+            // SEC_E_OK (and SEC_I_RENEGOTIATE after the token is handled) — hand back
+            // whatever plaintext we accumulated so far. recvPlain() will drive pump()
+            // again as long as it still needs more bytes.
+            if (ss == SEC_E_OK) return plain.empty() ? 1 : 1;   // always drove progress
             if (ss == SEC_I_RENEGOTIATE) {
                 // Schannel delivers the TLS 1.2 session ticket (CCS+Finished+
                 // NewSessionTicket) through DecryptMessage as SEC_I_RENEGOTIATE.

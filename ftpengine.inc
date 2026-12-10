@@ -10,6 +10,44 @@ static SOCKET openConnectedSocket(const std::string& host, int port, int& family
 
 static void applySocketTimeouts(SOCKET s, int recvSec = 60, int sendSec = 60);
 
+// ---- P0: cooperative transfer cancellation -------------------------------
+// A transfer registers its data socket here for as long as it owns it. When the
+// user disconnects, or the app exits, cancelAllTransfers() bumps g_cancelGen and
+// shutdown()s every registered socket: that makes a worker parked in a blocking
+// recv()/send() return immediately instead of waiting out the 60 s socket timeout.
+//
+// Safety contract: a worker MUST unregister its socket under g_cancelCs BEFORE it
+// closes it. cancelAllTransfers() holds the same lock while shutdown()ing, so any
+// socket still in the vector is guaranteed not to have been closed yet — we never
+// call shutdown() on a recycled handle.
+static CRITICAL_SECTION g_cancelCs;
+static std::vector<SOCKET> g_cancelSocks;
+static volatile LONG g_cancelGen = 0;
+
+static void cancelInit(){ InitializeCriticalSection(&g_cancelCs); }
+static LONG cancelSnapshot(){ return InterlockedCompareExchange(&g_cancelGen,0,0); }
+static bool cancelPending(LONG snap){ return InterlockedCompareExchange(&g_cancelGen,0,0) != snap; }
+
+static void cancelRegister(SOCKET s){
+    if (s == INVALID_SOCKET) return;
+    EnterCriticalSection(&g_cancelCs);
+    g_cancelSocks.push_back(s);
+    LeaveCriticalSection(&g_cancelCs);
+}
+static void cancelUnregister(SOCKET s){
+    if (s == INVALID_SOCKET) return;
+    EnterCriticalSection(&g_cancelCs);
+    for (size_t i = 0; i < g_cancelSocks.size(); ++i)
+        if (g_cancelSocks[i] == s){ g_cancelSocks[i] = g_cancelSocks.back(); g_cancelSocks.pop_back(); break; }
+    LeaveCriticalSection(&g_cancelCs);
+}
+static void cancelAllTransfers(){
+    InterlockedIncrement(&g_cancelGen);
+    EnterCriticalSection(&g_cancelCs);
+    for (size_t i = 0; i < g_cancelSocks.size(); ++i) shutdown(g_cancelSocks[i], SD_BOTH);
+    LeaveCriticalSection(&g_cancelCs);
+}
+
 struct DataChan {
     SOCKET s = INVALID_SOCKET;
     SOCKET listener = INVALID_SOCKET;
@@ -134,11 +172,18 @@ struct DataChan {
             std::string why;
             if (!tls->handshake(why)) {
                 postLog(hwnd, "Data channel TLS failed: " + why);
-                delete tls; tls = nullptr;
+                // Free the Schannel CredHandle/CtxtHandle acquired by handshake()
+                // before disposing the object: TlsChannel has no destructor, so a
+                // bare delete would leak one credential + one context per failed
+                // data connection (exhausts the SSPI handle table on long sessions).
+                tls->reset(); delete tls; tls = nullptr;
                 if (s != INVALID_SOCKET) { closesocket(s); s = INVALID_SOCKET; }
                 return false;
             }
         }
+        // P0: the data socket is now final. Publish it so cancelAllTransfers()
+        // can unblock us mid-transfer; close() removes it again before closing.
+        cancelRegister(s);
         return true;
     }
 
@@ -220,7 +265,13 @@ struct DataChan {
             }
             zInit = false;
         }
-        if (tls) { delete tls; tls = nullptr; }
+        // TlsChannel keeps SSPI handles in plain members and has no destructor, so
+        // release them explicitly before the object goes away. Otherwise every
+        // PROT P data connection (one per transfer) leaks a credential + a context.
+        if (tls) { tls->reset(); delete tls; tls = nullptr; }
+        // P0: unregister BEFORE closing — cancelAllTransfers() must never
+        // shutdown() a handle we have already closed and the OS may have reused.
+        cancelUnregister(s);
         if (s != INVALID_SOCKET) { closesocket(s); s = INVALID_SOCKET; }
         if (listener != INVALID_SOCKET) { closesocket(listener); listener = INVALID_SOCKET; }
     }
@@ -300,7 +351,10 @@ struct Ftp {
         sendCmd("RNTO " + to); return readReply() == 250;
     }
     void abort() {
-        if (ctrl != INVALID_SOCKET) { tls.reset(); closesocket(ctrl); ctrl = INVALID_SOCKET; }
+        // Always release the TLS handles: a failed handshake can leave them live
+        // even after the control socket has already been closed.
+        tls.reset();
+        if (ctrl != INVALID_SOCKET) { closesocket(ctrl); ctrl = INVALID_SOCKET; }
         connected = false;
         recvBuf.clear(); recvPos = 0;   // P-03: drop buffered bytes on disconnect
     }
@@ -578,7 +632,14 @@ bool Ftp::retr(HWND hwnd, const std::string& remote, const std::string& local,
 
     DataOpen d;
     std::string cmd = "RETR " + remote;
-    if (again) { sendCmd("REST " + std::to_string(again)); readReply(); }
+    if (again) {
+        sendCmd("REST " + std::to_string(again));
+        int rc = readReply();
+        if (rc != 350) {
+            postLog(hwnd, "REST refused (" + std::to_string(rc) + ") — resuming disabled, re-downloading from scratch");
+            again = 0;
+        }
+    }
     if (!d.begin(*this, hwnd, cmd, !g_pasvMode)) return false;
     FILE* fp = fopen(local.c_str(), again ? "ab" : "wb");
     if (!fp) { d.dc.close(); postLog(hwnd, "Cannot write " + local); return false; }
@@ -588,7 +649,10 @@ bool Ftp::retr(HWND hwnd, const std::string& remote, const std::string& local,
     bool ascii = (g_xferMode == 1);
     int n;
     bool recvFailed = false;
+    bool cancelled = false;
+    LONG csnap = cancelSnapshot();   // P0: abort if the user disconnects mid-transfer
     for (;;) {
+        if (cancelPending(csnap)) { cancelled = true; break; }
         n = d.dc.readBytes(buf, sizeof(buf));
         if (n == 0) break;                       // end of file
         if (n < 0) { recvFailed = true; break; } // timeout / reset
@@ -623,6 +687,14 @@ bool Ftp::retr(HWND hwnd, const std::string& remote, const std::string& local,
     }
     // P1#10: recvFailed is set only when a read actually errored.
     fclose(fp); d.dc.close();
+    if (cancelled) {
+        // P0: drop the control channel. A queued completion reply (426/451) must
+        // not be left in the buffer, or the next transfer reusing this pooled
+        // connection would read it as the answer to its own command.
+        abort();
+        postLog(hwnd, "Download of " + name + " cancelled");
+        return false;
+    }
     // P1#12: the final reply is 226 on success; 426/451/550/552 all mean failure.
     int fin = readReply();
     if (recvFailed || (fin != 226 && fin != 250)) {
@@ -674,15 +746,31 @@ bool Ftp::stor(HWND hwnd, const std::string& local, const std::string& remote,
     _fseeki64(fp, (__int64)again, SEEK_SET);
 
     DataOpen d;
-    std::string cmd = std::string(again ? "APPE " : "STOR ") + remote;
-    if (again) { sendCmd("REST " + std::to_string(again)); readReply(); }
+    std::string cmd;
+    if (again) {
+        sendCmd("REST " + std::to_string(again));
+        int rc = readReply();
+        if (rc != 350) {
+            postLog(hwnd, "REST refused (" + std::to_string(rc) + ") — resuming disabled, re-uploading from scratch");
+            again = 0;
+            _fseeki64(fp, 0, SEEK_SET);
+            cmd = std::string("STOR ") + remote;
+        } else {
+            cmd = std::string("APPE ") + remote;
+        }
+    } else {
+        cmd = std::string("STOR ") + remote;
+    }
     if (!d.begin(*this, hwnd, cmd, !g_pasvMode)) { fclose(fp); return false; }
     char buf[65536];
     unsigned long long done = again, uploadBytes = 0;
     DWORD t0 = GetTickCount(), lastPost = 0;
     bool ascii = (g_xferMode == 1);
     size_t n;
+    bool cancelled = false;
+    LONG csnap = cancelSnapshot();   // P0: abort if the user disconnects mid-transfer
     while ((n = fread(buf, 1, sizeof(buf), fp)) > 0) {
+        if (cancelPending(csnap)) { cancelled = true; break; }
         std::string payload; const char* p = buf; int len = (int)n;
         if (ascii) {
             payload.reserve(n * 2);
@@ -692,7 +780,11 @@ bool Ftp::stor(HWND hwnd, const std::string& local, const std::string& remote,
             }
             p = payload.data(); len = (int)payload.size();
         }
-        if (d.dc.writeBytes(p, len) < 0) { fclose(fp); d.dc.close(); return false; }
+        if (d.dc.writeBytes(p, len) < 0) {
+            fclose(fp); d.dc.close();
+            if (cancelPending(csnap)) abort();   // cancelled: don't reuse a desynced control channel
+            return false;
+        }
         done += n; uploadBytes += n;
         rateLimitThrottle((unsigned long long)n);   // I-14: aggregate KB/s cap
         DWORD now = GetTickCount();
@@ -703,7 +795,22 @@ bool Ftp::stor(HWND hwnd, const std::string& local, const std::string& remote,
             postProg(hwnd, taskId, done, fsz, kb);
         }
     }
+    // P1: a local read error makes fread return 0 and the loop exit cleanly, so
+    // without this check a truncated upload would be reported as success if the
+    // server still answers 226.
+    if (ferror(fp)) {
+        fclose(fp); d.dc.close(); abort();
+        postLog(hwnd, "Upload of " + name + " aborted: local file read error");
+        return false;
+    }
     fclose(fp); d.dc.close();
+    if (cancelled) {
+        // P0: see retr() — abort so no stale completion reply survives on the
+        // pooled control connection.
+        abort();
+        postLog(hwnd, "Upload of " + name + " cancelled");
+        return false;
+    }
     int fin = readReply();
     if (fin != 226 && fin != 250) {
         postLog(hwnd, "Upload of " + name + " was rejected by the server (" + std::to_string(fin) + ")");

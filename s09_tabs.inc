@@ -15,8 +15,8 @@ static int g_tabDragX=0, g_tabDragY=0;   // drag start point (client coords)
 static bool g_topTabDragging=false; // has moved past the drag threshold
 
 static std::wstring tabLabel(int idx);   // fwd
-static int tabBarHeight(){ return DPI(19); }
-static int tabCloseW(){ return DPI(16); }
+static int tabBarHeight(){ return DPI(26); }   // Xftp 标题行 26px（含底部蓝线 4px）
+static int tabCloseW(){ return DPI(12); }   // Xftp 实测关闭叉 12×12（spec §2.5）
 static void tabBarRefresh();             // fwd
 static LRESULT CALLBACK TabBarWndProc(HWND,UINT,WPARAM,LPARAM);   // fwd
 static void tabClose(int i);             // fwd
@@ -27,15 +27,16 @@ static int tabWidth(int idx){
     if(idx<0||idx>=(int)g_tabs.size()) return DPI(80);
     std::wstring t=tabLabel(idx);
     SIZE sz{}; HDC dc=GetDC(g_tabBar?g_tabBar:nullptr);
-    if(dc){ HFONT f=(HFONT)GetStockObject(DEFAULT_GUI_FONT); HFONT of=(HFONT)SelectObject(dc,f);
-        GetTextExtentPoint32W(dc,t.c_str(),(int)t.size(),&sz); SelectObject(dc,of); ReleaseDC(nullptr,dc); }
+    if(dc){ HFONT f=TabFont(); HFONT of=(HFONT)SelectObject(dc,f);
+        GetTextExtentPoint32W(dc,t.c_str(),(int)t.size(),&sz); SelectObject(dc,of);
+        ReleaseDC(g_tabBar?g_tabBar:nullptr,dc); }
     int labelOff=(idx>=0&&idx<(int)g_tabs.size()&&g_tabs[idx].group>0)?DPI(14):DPI(8);
     return DPI(14)+sz.cx+DPI(6)+tabCloseW()+DPI(8)+(labelOff-DPI(8));
 }
 
-// Draw the whole tab bar. Xftp style (spec §2.1): the selected tab is a solid
-// deep-blue rectangle filled to the full row height with white text; a 1px blue
-// rule runs from the right edge of the last tab to the right edge of the window.
+// Draw the whole tab bar. Xftp style (spec §2.5): the selected tab is a solid
+// #46A7ED rectangle filled to the full row height with white text; a 4px #46A7ED
+// rule runs across the WHOLE tab-bar width (not just after the last tab).
 static void tabBarPaint(HWND hwnd,HDC dc){
     RECT rc; GetClientRect(hwnd,&rc);
     ThemePal th=ThemeCol();
@@ -43,101 +44,124 @@ static void tabBarPaint(HWND hwnd,HDC dc){
     FillRect(dc,&rc,bg);
     DeleteObject(bg);
     if(g_tabs.empty()){ TabCtx& t=ensureTab(0); (void)t; tabSwitch(0); }
-    COLORREF selBlue=RGB(0,78,162);          // Xftp 选中标签深蓝实心
-    int x=DPI(4);
+    COLORREF selBlue=RGB(0x46,0xA7,0xED);    // Xftp 选中标签/贯穿线 浅蓝
+    int x=DPI(19);   // Xftp 标签起始 x = 会话栏 225 + 19（spec §1.4）
     int lastRight=x;
     int rowH=rc.bottom-rc.top;
+    const int tabTop=DPI(1);                 // 标签顶部留白
+    const int botRuleH=DPI(4);               // 底部贯穿蓝线高度
+    int tabBot=rc.bottom-botRuleH;           // 标签本体下沿（蓝线上沿）
+    if(tabBot<=tabTop+DPI(8)) tabBot=rc.bottom-DPI(2);
     for(int i=0;i<(int)g_tabs.size();++i){
         int w=tabWidth(i);
-        // 整行高：选中标签从行顶到底，蓝色实心。
-        RECT r{x,DPI(1),x+w,rc.bottom};
+        RECT r{x,tabTop,x+w,tabBot+DPI(4)};
         bool active=(i==g_activeTab);
-        // Tab body：选中=深蓝实心，未选中=浅底。
-        HBRUSH body=CreateSolidBrush(active?selBlue:th.tabBg);
+        // Tab body：选中=浅蓝实心，未选中=与栏底同色（Xftp 未选中标签无边框无色差）。
+        HBRUSH body=CreateSolidBrush(active?selBlue:th.bg);
         FillRect(dc,&r,body); DeleteObject(body);
-        // 未选中标签用浅色分隔线勾边。
-        if(!active){
-            HPEN pen=CreatePen(PS_SOLID,1,th.sep); HPEN op=(HPEN)SelectObject(dc,pen);
-            MoveToEx(dc,r.left,r.top,nullptr); LineTo(dc,r.left,r.bottom);
-            SelectObject(dc,op); DeleteObject(pen);
-        }
-        // Group indicator: a small colored dot before the label (1-4 = 4 colors).
+        // 标签文字前的灰色小圆点：Xftp 8 1:1 实测选中标签内 y159..175、x245..252
+        // 有一块 8px 的 RGB(217,217,217) 实心方块（连接状态指示点），
+        // 并不是按分组着色的彩色点。未分组标签同样有这个点。
         int gid=g_tabs[i].group;
-        if(gid>0){
-            static const COLORREF gcol[5]={0,RGB(0x4c,0x9a,0xff),RGB(0x4c,0xd0,0x7a),RGB(0xff,0xb4,0x4c),RGB(0xff,0x6b,0x8a)};
-            COLORREF gc=gcol[(gid<=4)?gid:1];
-            HBRUSH gb=CreateSolidBrush(gc);
-            int gx=r.left+DPI(6), gy=(r.top+r.bottom)/2, gr=DPI(3);
-            SelectObject(dc,GetStockObject(NULL_PEN));
+        {
+            COLORREF dotCol;
+            if(active) dotCol=RGB(217,217,217);
+            else if(gid>0){
+                static const COLORREF gcol[5]={0,RGB(0x4c,0x9a,0xff),RGB(0x4c,0xd0,0x7a),RGB(0xff,0xb4,0x4c),RGB(0xff,0x6b,0x8a)};
+                dotCol=gcol[(gid<=4)?gid:1];
+            } else dotCol=RGB(150,150,150);
+            HBRUSH gb=CreateSolidBrush(dotCol);
+            int gx=r.left+DPI(6), gy=(r.top+r.bottom)/2, gr=DPI(4);
+            HGDIOBJ oldPen=SelectObject(dc,GetStockObject(NULL_PEN));
+            HGDIOBJ oldBrush=SelectObject(dc,gb);   // P0: select dotCol, else Ellipse uses the DC's default white brush
             Ellipse(dc,gx-gr,gy-gr,gx+gr,gy+gr);
+            SelectObject(dc,oldBrush); SelectObject(dc,oldPen);
             DeleteObject(gb);
         }
-        // Label：选中白字。
+        // Label：选中白字，未选中 #7A7A7A（spec §2.5），字体单独 12px em。
         std::wstring t=tabLabel(i);
         SetBkMode(dc,TRANSPARENT);
-        SetTextColor(dc,active?RGB(255,255,255):th.text);
-        HFONT f=(HFONT)GetStockObject(DEFAULT_GUI_FONT);
+        SetTextColor(dc,active?RGB(255,255,255):RGB(0x7A,0x7A,0x7A));
+        HFONT f=TabFont();   // 标签文字 12px em（Xftp 墨迹 12–13px）
         HFONT of=(HFONT)SelectObject(dc,f);
-        int labelOff=gid>0?DPI(14):DPI(8);
+        int labelOff=DPI(14);
         RECT tr{r.left+labelOff,r.top,r.right-tabCloseW()-DPI(6),r.bottom};
         DrawTextW(dc,t.c_str(),(int)t.size(),&tr,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
         SelectObject(dc,of);
-        // Close button ×：选中标签用白 ×。
+        // Close button ×：Xftp 的关闭叉是**细灰线**（选中标签上也是灰，不是白），
+        // 1:1 截图里选中标签内的 × 由 RGB(217,217,217) 细线组成。
         RECT cr{r.right-tabCloseW()-DPI(4),r.top,r.right-DPI(2),r.bottom};
         bool chov=(i==g_tabHoverClose), cdown=(i==g_tabDownClose);
         if(cdown){
-            HBRUSH cb=CreateSolidBrush(RGB(255,255,255));
+            HBRUSH cb=CreateSolidBrush(active?RGB(200,235,255):RGB(230,230,230));
             RECT br{cr.left+DPI(1),cr.top+DPI(3),cr.right-DPI(1),cr.bottom-DPI(3)};
             FillRect(dc,&br,cb); DeleteObject(cb);
         }
-        HPEN xp=CreatePen(PS_SOLID,1,active?RGB(255,255,255):th.textDim);
+        COLORREF xcol=active?RGB(217,217,217):RGB(0x7A,0x7A,0x7A);
+        HPEN xp=CreatePen(PS_SOLID,1,xcol);
         HPEN oxp=(HPEN)SelectObject(dc,xp);
         int cx=(cr.left+cr.right)/2, cy=(cr.top+cr.bottom)/2, d=DPI(3);
         MoveToEx(dc,cx-d,cy-d,nullptr); LineTo(dc,cx+d,cy+d);
         MoveToEx(dc,cx-d,cy+d,nullptr); LineTo(dc,cx+d,cy-d);
         SelectObject(dc,oxp); DeleteObject(xp);
-        x += w+DPI(2);
+        x += w;                       // Xftp 相邻标签贴边、无间距（spec §2.5）
         lastRight = x;
         if(x>rc.right) break;
     }
-    // §2.1：标签行右侧 1px 蓝色横线，从最后一个标签右边缘延伸到窗口最右。
-    if(lastRight < rc.right){
-        int ly = rc.bottom - DPI(2);
-        HPEN pen=CreatePen(PS_SOLID,1,selBlue); HPEN op=(HPEN)SelectObject(dc,pen);
-        MoveToEx(dc,lastRight,ly,nullptr); LineTo(dc,rc.right,ly);
-        SelectObject(dc,op); DeleteObject(pen);
-        // 蓝线沿整个标签行底部再铺一条，强化贯穿效果。
-        (void)rowH;
+    // 底部横线：Xftp 1400×900 原图实测 y=181..184，
+    // 左侧文件面板标签区 x=242..811 是 4px #46A7ED，右侧面板是 #A0A6AA。
+    // 整条先铺灰，再在左侧面板区间覆盖蓝线。
+    if(botRuleH>0 && rc.bottom>botRuleH){
+        RECT br{0,rc.bottom-botRuleH,rc.right,rc.bottom};
+        HBRUSH gb=CreateSolidBrush(RGB(0xA0,0xA6,0xAA));
+        FillRect(dc,&br,gb); DeleteObject(gb);
+        int split=g_tabRuleSplit>=0 ? g_tabRuleSplit : rc.right;
+        if(split>rc.left) split-=rc.left;
+        if(split>rc.right) split=rc.right;
+        if(split>DPI(19)){
+            RECT blue{DPI(19),rc.bottom-botRuleH,split,rc.bottom};
+            HBRUSH bb=CreateSolidBrush(selBlue);
+            FillRect(dc,&blue,bb); DeleteObject(bb);
+        }
     }
 }
 
 // Hit-test: returns the tab index under (x,y), and whether it hit the close btn.
 static int tabHitTest(HWND hwnd,int x,int y,bool* close){
     if(close) *close=false;
-    int bx=DPI(4);
+    RECT client{0,0,0,0}; if(hwnd) GetClientRect(hwnd,&client);
+    int rightmost = client.right>0 ? client.right : 4096;
+    int bottom    = client.bottom>0 ? client.bottom : DPI(30);
+    int bx=DPI(19);
     for(int i=0;i<(int)g_tabs.size();++i){
         int w=tabWidth(i);
-        RECT r{bx,DPI(3),bx+w,tabBarHeight()-DPI(3)};
+        // Hit area mirrors the painted tab body (full bar height/width) so the
+        // bottom half of a tab and every tab after the first are clickable. The
+        // old `bx > tabBarHeight()*3` guard stopped after ~78px of tabs.
+        RECT r{bx,DPI(1),bx+w,bottom};
         if(x>=r.left&&x<=r.right&&y>=r.top&&y<=r.bottom){
             RECT cr{r.right-tabCloseW()-DPI(4),r.top,r.right-DPI(2),r.bottom};
             if(close && x>=cr.left&&x<=cr.right) *close=true;
             return i;
         }
-        bx += w+DPI(2);
-        if(bx>tabBarHeight()*3) break;
+        bx += w;                       // 与绘制一致：相邻标签贴边无间距
+        if(bx>rightmost) break;
     }
     return -1;
 }
 // S-09: returns the tab whose group dot the point is over (drop-to-regroup), or -1.
 static int tabGroupHitTest(int x,int y){
-    int bx=DPI(4);
+    RECT client{0,0,0,0}; if(g_tabBar) GetClientRect(g_tabBar,&client);
+    int rightmost = client.right>0 ? client.right : 4096;
+    int bottom    = client.bottom>0 ? client.bottom : DPI(30);
+    int bx=DPI(19);
     for(int i=0;i<(int)g_tabs.size();++i){
         int w=tabWidth(i);
-        RECT r{bx,DPI(3),bx+w,tabBarHeight()-DPI(3)};
+        RECT r{bx,DPI(1),bx+w,bottom};
         if(x>=r.left+DPI(2)&&x<=r.left+DPI(10)&&y>=r.top&&y<=r.bottom)
             return i;
-        bx += w+DPI(2);
-        if(bx>tabBarHeight()*3) break;
+        bx += w;
+        if(bx>rightmost) break;
     }
     return -1;
 }
@@ -317,6 +341,11 @@ static void tabClose(int i){
     if(g_busy && g_workerTab==i){ ReleaseMutex(g_qMutex); return; }
     if(g_tabs.size()<=1){ ReleaseMutex(g_qMutex); tabBarRefresh(); return; }
     bool wasActive=(i==g_activeTab);
+    // P0: release this tab's own FTP/TLS resources before the unique_ptr runs the
+    // Ftp destructor. TlsChannel holds raw Schannel handles and has no destructor,
+    // so abort() (which now always calls tls.reset()) is what frees them; without
+    // this every closed FTPS tab leaks a credential + context handle.
+    if(g_tabs[i].ftp) g_tabs[i].ftp->abort();
     g_tabs.erase(g_tabs.begin()+i);
     ReleaseMutex(g_qMutex);
     if(wasActive){

@@ -195,7 +195,7 @@ static const char* S_ZH[S_COUNT]={
   /*S_MASTER_TITLE*/"主密码 - craftFtp",
   /*S_MASTER_NEW*/"新主密码:",
   /*S_MASTER_CUR*/"当前主密码:",
-  /*S_MASTER_HINT*/"启用后，会话密码将以主密码加密存储 (AES-256)。主密码不落盘，请牢记。",
+  /*S_MASTER_HINT*/"启用后，会话密码将以主密码加密存储 (AES-256-GCM)。主密码不落盘，请牢记。",
   /*S_MASTER_SET*/"设置(&S)",
   /*S_MASTER_CHANGE*/"更改(&C)",
   /*S_MASTER_DISABLE*/"关闭主密码(&D)",
@@ -577,7 +577,7 @@ static const char* S_EN[S_COUNT]={
   /*S_MASTER_TITLE*/"Master Password - craftFtp",
   /*S_MASTER_NEW*/"New master password:",
   /*S_MASTER_CUR*/"Current master password:",
-  /*S_MASTER_HINT*/"When enabled, session passwords are encrypted with the master password (AES-256). It is never stored; remember it.",
+  /*S_MASTER_HINT*/"When enabled, session passwords are encrypted with the master password (AES-256-GCM). It is never stored; remember it.",
   /*S_MASTER_SET*/"&Set",
   /*S_MASTER_CHANGE*/"&Change",
   /*S_MASTER_DISABLE*/"&Disable",
@@ -938,6 +938,17 @@ static Lang DetectSystemLang(){
 // ---- BuildLangMenu: construct the full menu bar from L() strings ----
 // Xftp 8 资源 133 逐项对齐（P0）。craftFtp 扩展项保留处理器但归入对应子菜单，
 // 不再作为独立顶层项。文案/顺序/分隔线以 Xftp 为准。
+// spec §2.1：顶层菜单自绘，底色 #F0F0F0，首项文字 x=28，项间空隙 17px。
+static std::wstring g_topMenuLabels[7];
+static std::wstring* TopMenuLabelPtr(void* p){
+    for(int i=0;i<7;++i) if(p==(void*)g_topMenuLabels[i].c_str()) return &g_topMenuLabels[i];
+    return nullptr;
+}
+static void AppendTopMenu(HMENU bar,int idx,HMENU popup,const std::wstring& label){
+    g_topMenuLabels[idx]=label;
+    AppendMenuW(bar,MF_POPUP|MF_OWNERDRAW,(UINT_PTR)popup,
+                (LPCWSTR)g_topMenuLabels[idx].c_str());
+}
 static HMENU BuildLangMenu(HWND hwnd){
     if(GetMenu(hwnd)) DestroyMenu(GetMenu(hwnd));
     HMENU mb=CreateMenu();
@@ -965,7 +976,7 @@ static HMENU BuildLangMenu(HWND hwnd){
       AppendMenuW(m,MF_POPUP,(UINT_PTR)rm,W(S_FILE_RECENT).c_str()); }
     AppendMenuA(m,MF_SEPARATOR,0,nullptr);
     AppendMenuW(m,MF_STRING,IDM_EXIT,W(S_EXIT).c_str());
-    AppendMenuW(mb,MF_POPUP,(UINT_PTR)m,W(S_FILE).c_str());
+    AppendTopMenu(mb,0,m,W(S_FILE));
 
     // ===== 编辑(E) — Xftp: 复制/粘贴 | 全选 | 搜索 Ctrl+F（无剪切、无打开本地）
     m=CreatePopupMenu();
@@ -975,7 +986,7 @@ static HMENU BuildLangMenu(HWND hwnd){
     AppendMenuW(m,MF_STRING,IDM_SELECTALL,W(S_SELECTALL).c_str());
     AppendMenuA(m,MF_SEPARATOR,0,nullptr);
     AppendMenuW(m,MF_STRING,IDM_EDIT_FIND,W(S_EDIT_FIND).c_str());
-    AppendMenuW(mb,MF_POPUP,(UINT_PTR)m,W(S_EDIT).c_str());
+    AppendTopMenu(mb,1,m,W(S_EDIT));
 
     // ===== 查看(V) — 工具栏子菜单 | 状态栏 | 切换队列/文件夹树/会话管理器/日志 |
     //       主题 | 大图标/图标/列表/详细信息 | 图标排列方式 | 刷新
@@ -1012,7 +1023,7 @@ static HMENU BuildLangMenu(HWND hwnd){
       AppendMenuW(m,MF_POPUP,(UINT_PTR)ia,W(S_VIEW_ICONARRANGE).c_str()); }
     AppendMenuA(m,MF_SEPARATOR,0,nullptr);
     AppendMenuW(m,MF_STRING,IDM_REFRESH,W(S_REFRESH).c_str());
-    AppendMenuW(mb,MF_POPUP,(UINT_PTR)m,W(S_VIEW).c_str());
+    AppendTopMenu(mb,2,m,W(S_VIEW));
 
     // ===== 命令(C) — 向右/向左传输 | 迁移类型 | 新建(文件夹/文件) | 重命名/删除/更改权限 |
     //       FTP Command | 同步文件夹浏览
@@ -1036,7 +1047,7 @@ static HMENU BuildLangMenu(HWND hwnd){
     AppendMenuA(m,MF_SEPARATOR,0,nullptr);
     AppendMenuW(m,MF_STRING,IDM_CMD_FTPCMD,W(S_CMD_FTPCMD).c_str());
     AppendMenuW(m,MF_STRING|(g_navSync?MF_CHECKED:0),IDM_NAVSYNC,W(S_NAVSYNC).c_str());
-    AppendMenuW(mb,MF_POPUP,(UINT_PTR)m,W(S_COMMAND).c_str());
+    AppendTopMenu(mb,3,m,W(S_COMMAND));
 
     // ===== 工具(T) — 密钥管理者/用户密钥/密钥向导/外部终端/认证配置 | 设置主密码 |
     //       传输预订 | 同步文件夹 | 用户数据文件夹/界面语言 | 选项
@@ -1060,7 +1071,7 @@ static HMENU BuildLangMenu(HWND hwnd){
       AppendMenuW(m,MF_POPUP,(UINT_PTR)lm,W(S_TOOL_LANGUAGE).c_str()); }
     AppendMenuA(m,MF_SEPARATOR,0,nullptr);
     AppendMenuW(m,MF_STRING,IDM_OPTIONS,W(S_TOOL_OPTIONS).c_str());
-    AppendMenuW(mb,MF_POPUP,(UINT_PTR)m,W(S_TOOLS).c_str());
+    AppendTopMenu(mb,4,m,W(S_TOOLS));
 
     // ===== 窗口(W) — 新建文件传输/新建终端/新建垂直选项卡组 | 全部关闭
     m=CreatePopupMenu();
@@ -1069,7 +1080,7 @@ static HMENU BuildLangMenu(HWND hwnd){
     AppendMenuW(m,MF_STRING,IDM_WIN_NEWTABGROUP,W(S_WIN_NEWTABGROUP).c_str());
     AppendMenuA(m,MF_SEPARATOR,0,nullptr);
     AppendMenuW(m,MF_STRING,IDM_WIN_CLOSEALL,W(S_WIN_CLOSEALL).c_str());
-    AppendMenuW(mb,MF_POPUP,(UINT_PTR)m,W(S_WINDOW).c_str());
+    AppendTopMenu(mb,5,m,W(S_WINDOW));
 
     // ===== 帮助(H) — 帮助/帮助PDF/网页/技术支持/反馈 | 检查更新 | 注册许可证 | 关于
     m=CreatePopupMenu();
@@ -1083,7 +1094,7 @@ static HMENU BuildLangMenu(HWND hwnd){
     AppendMenuA(m,MF_SEPARATOR,0,nullptr);
     AppendMenuW(m,MF_STRING,IDM_HELP_LICENSE,W(S_HELP_LICENSE).c_str());
     AppendMenuW(m,MF_STRING,IDM_ABOUT,W(S_ABOUT).c_str());
-    AppendMenuW(mb,MF_POPUP,(UINT_PTR)m,W(S_HELP).c_str());
+    AppendTopMenu(mb,6,m,W(S_HELP));
 
     SetMenu(hwnd,mb);
     return mb;
@@ -1123,6 +1134,7 @@ static void RefreshAllHeaders(HWND hwnd){
         if(list>=0 && col<g_colWCount[list]) c.cx=cw(list,col,h.cx);
         else c.cx=DPI(h.cx);
         ListView_SetColumn(h.lv,h.idx,&c); }
+    if(g_qHeader) InvalidateRect(g_qHeader,nullptr,TRUE);  // 自绘队列列头跟随语言切换
     g_inRefreshHeaders=false;
 }
 // Re-apply toolbar button captions in the active language.

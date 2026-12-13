@@ -169,16 +169,27 @@ static bool sftpCheckHostKey(LIBSSH2_SESSION* sess, const std::string& hostPort,
     }
     // Unknown host key: ask the UI thread. The UI shows a Yes/No/Cancel prompt
     // (Yes=remember+accept, No=this time, Cancel=reject). Block until answered.
-    if(!g_hkReqReady || !g_hkAnsReady){ why = "host key dialog unavailable"; return false; }
-    WaitForSingleObject(g_hkMutex, INFINITE);
-    g_hkReq.hostPort = hostPort;
-    g_hkReq.fingerprint = fingerprint;
-    g_hkReq.typeStr = typeStr;
-    ResetEvent(g_hkAnsReady);
-    SetEvent(g_hkReqReady);
+    if(!g_hkReqReady || !g_hkMutex){ why = "host key dialog unavailable"; return false; }
+    auto req=std::make_shared<HostKeyReq>();
+    req->hostPort=hostPort; req->fingerprint=fingerprint; req->typeStr=typeStr;
+    req->ansEvent=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+    if(!req->ansEvent){ why="cannot create host key confirmation event"; return false; }
+    WaitForSingleObject(g_hkMutex,INFINITE);
+    g_hkPending.push_back(req);
     ReleaseMutex(g_hkMutex);
-    WaitForSingleObject(g_hkAnsReady, INFINITE);   // blocked until UI answers
-    int act = g_hkAns.act;
+    SetEvent(g_hkReqReady);
+    for(;;){
+        DWORD wr=WaitForSingleObject(req->ansEvent,500);
+        if(wr==WAIT_OBJECT_0) break;
+        if(InterlockedCompareExchange(&g_exiting,0,0)){
+            req->act=-1; SetEvent(req->ansEvent); break;
+        }
+    }
+    int act = req->act;
+    // During shutdown the UI may already hold this shared request and be about
+    // to signal the event. Leave the handle for OS cleanup instead of closing
+    // it while another thread can still call SetEvent().
+    if(!InterlockedCompareExchange(&g_exiting,0,0)) CloseHandle(req->ansEvent);
     if(act == 1){        // remember + accept
         { std::lock_guard<std::mutex> lk(g_knownHostsMu); g_knownHosts[hostPort] = fingerprint; }
         saveSessions();
@@ -224,6 +235,236 @@ static SOCKET sftpTcpConnect(const std::string& host, int port, std::string& why
     return s;
 }
 
+// ---- MFA / keyboard-interactive (ported from craftShell TryKbdInt) ---------
+// libssh2 calls the response callback synchronously on the worker thread. The
+// request context is thread_local, NOT libssh2's abstract pointer: the target
+// session tunnelled over a jump channel already uses abstract for SEND/RECV.
+struct SftpAuthUiCtx { HWND hwnd=nullptr; bool cancelled=false; bool challenged=false; };
+static thread_local SftpAuthUiCtx* g_authUiCtx=nullptr;
+struct SftpAuthUiGuard {
+    SftpAuthUiCtx* old=nullptr;
+    explicit SftpAuthUiGuard(SftpAuthUiCtx* n):old(g_authUiCtx){ g_authUiCtx=n; }
+    ~SftpAuthUiGuard(){ g_authUiCtx=old; }
+};
+// Block the worker until the UI dialog collects answers. 120s hard cap (same as
+// craftShell); the dialog also auto-cancels on its own 120s timer.
+static bool sftpAskMfa(const std::string& name,const std::string& instr,
+                       const std::vector<std::string>& prompts,
+                       std::vector<std::string>& answers){
+    SftpAuthUiCtx* ui=g_authUiCtx;
+    if(!ui || !ui->hwnd || !g_mfaReqReady || !g_mfaMutex) return false;
+    auto req=std::make_shared<MfaReq>();
+    req->name=name; req->instruction=instr; req->prompts=prompts;
+    req->ansEvent=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+    if(!req->ansEvent) return false;
+    WaitForSingleObject(g_mfaMutex,INFINITE);
+    g_mfaPending.push_back(req);
+    ReleaseMutex(g_mfaMutex);
+    SetEvent(g_mfaReqReady);
+    ULONGLONG deadline=GetTickCount64()+120000;
+    bool got=false;
+    for(;;){
+        if(WaitForSingleObject(req->ansEvent,200)==WAIT_OBJECT_0){ got=req->ok; break; }
+        if(GetTickCount64()>deadline || InterlockedCompareExchange(&g_exiting,0,0)){
+            // Don't close the handle: the UI dialog may still signal it.
+            req->ok=false; SetEvent(req->ansEvent); break;
+        }
+    }
+    // Only the normal answer path can safely close the event. A timeout or
+    // shutdown leaves it to OS cleanup, matching the host-key prompt path.
+    if(got && !InterlockedCompareExchange(&g_exiting,0,0)) CloseHandle(req->ansEvent);
+    if(got) answers=req->answers;
+    else ui->cancelled=true;
+    return got;
+}
+static LIBSSH2_USERAUTH_KBDINT_RESPONSE_FUNC(sftpKbdCb){
+    (void)abstract;
+    if(g_authUiCtx) g_authUiCtx->challenged=true;   // server really sent a challenge
+    std::vector<std::string> ps;
+    if(num_prompts>0 && prompts) for(int i=0;i<num_prompts;++i)
+        ps.push_back(prompts[i].text
+            ? std::string((const char*)prompts[i].text,(size_t)prompts[i].length)
+            : std::string());
+    std::vector<std::string> ans;
+    bool got=sftpAskMfa(name?std::string(name,(size_t)name_len):std::string(),
+                        instruction?std::string(instruction,(size_t)instruction_len):std::string(),ps,ans);
+    if(!got && g_authUiCtx) g_authUiCtx->cancelled=true;
+    // Empty answer on cancel: never forge the login password as an OTP code.
+    for(int i=0;i<num_prompts;++i){
+        const std::string a=(i<(int)ans.size())?ans[i]:std::string();
+        responses[i].text=a.empty()?nullptr:(char*)malloc(a.size()+1);
+        if(responses[i].text){ memcpy(responses[i].text,a.data(),a.size()); responses[i].text[a.size()]='\0'; }
+        responses[i].length=(unsigned int)a.size();
+    }
+}
+
+// ---- OpenSSH private key support -------------------------------------------
+// The in-tree libssh2 build uses the WinCNG backend, whose private-key loader
+// only recognises the PEM_RSA / PEM_DSA headers. The "BEGIN OPENSSH PRIVATE KEY"
+// files ssh-keygen writes by default therefore never load: libssh2 derives a
+// public key the server rejects and signing fails with "Callback returned
+// error", so every key-based session fails to log in. Convert unencrypted
+// OpenSSH RSA keys to PKCS#1 PEM in memory and feed them through the
+// frommemory API, which WinCNG can import.
+typedef std::vector<unsigned char> SftpBig;   // big-endian
+
+static std::string sftpB64Decode(const std::string& in){
+    static const char* T="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    signed char rev[256]; memset(rev,-1,sizeof(rev));
+    for(int i=0;i<64;i++) rev[(unsigned char)T[i]]=(signed char)i;
+    std::string out; unsigned val=0; int bits=0;
+    for(char c : in){
+        if(c=='=') break;
+        signed char d=rev[(unsigned char)c];
+        if(d<0) continue;                       // whitespace / line breaks
+        val=(val<<6)|(unsigned)d; bits+=6;
+        if(bits>=8){ bits-=8; out.push_back((char)((val>>bits)&0xFF)); }
+    }
+    return out;
+}
+static std::string sftpB64Encode(const unsigned char* d,size_t n){
+    static const char* T="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out; unsigned val=0; int bits=0;
+    for(size_t i=0;i<n;i++){
+        val=(val<<8)|d[i]; bits+=8;
+        while(bits>=6){ bits-=6; out.push_back(T[(val>>bits)&0x3F]); }
+    }
+    if(bits>0) out.push_back(T[(val<<(6-bits))&0x3F]);
+    while(out.size()%4) out.push_back('=');
+    return out;
+}
+static void sftpBigStrip(SftpBig& b){
+    size_t i=0; while(i+1<b.size()&&b[i]==0) i++;
+    if(i) b.erase(b.begin(),b.begin()+i);
+}
+static int sftpBigCmp(const SftpBig& a,const SftpBig& b){
+    SftpBig x=a,y=b; sftpBigStrip(x); sftpBigStrip(y);
+    if(x.size()!=y.size()) return x.size()<y.size()?-1:1;
+    return memcmp(x.data(),y.data(),x.size());
+}
+static void sftpBigSub(SftpBig& a,const SftpBig& b){   // requires a >= b
+    int i=(int)a.size()-1,j=(int)b.size()-1,borrow=0;
+    while(i>=0){
+        int v=a[i]-borrow-(j>=0?b[j]:0);
+        if(v<0){ v+=256; borrow=1; } else borrow=0;
+        a[i]=(unsigned char)v; i--; j--;
+    }
+}
+static void sftpBigShl1(SftpBig& a){
+    unsigned carry=0;
+    for(size_t i=a.size();i-->0;){ unsigned v=((unsigned)a[i]<<1)|carry; a[i]=(unsigned char)(v&0xFF); carry=v>>8; }
+    if(carry) a.insert(a.begin(),(unsigned char)carry);
+}
+static SftpBig sftpBigMod(const SftpBig& d,const SftpBig& m){   // d mod m
+    SftpBig r;
+    for(size_t i=0;i<d.size();i++)
+        for(int b=7;b>=0;b--){
+            sftpBigShl1(r);
+            if((d[i]>>b)&1){ if(r.empty()) r.assign(1,1); else r.back()|=1; }
+            if(sftpBigCmp(r,m)>=0) sftpBigSub(r,m);
+        }
+    sftpBigStrip(r);
+    if(r.empty()) r.assign(1,0);
+    return r;
+}
+static void sftpDerLen(std::string& out,size_t n){
+    if(n<128){ out.push_back((char)n); return; }
+    std::string lb;
+    while(n){ lb.insert(lb.begin(),(char)(n&0xFF)); n>>=8; }
+    out.push_back((char)(0x80|lb.size()));
+    out.append(lb);
+}
+static void sftpDerInt(std::string& out,const SftpBig& v){
+    SftpBig b=v; sftpBigStrip(b);
+    if(b.empty()) b.assign(1,0);
+    std::string body;
+    if(b[0]&0x80) body.push_back((char)0);      // keep it positive
+    body.append((const char*)b.data(),b.size());
+    out.push_back((char)0x02);
+    sftpDerLen(out,body.size());
+    out.append(body);
+}
+// Returns false for anything that is not an unencrypted OpenSSH RSA key
+// (encrypted keys, ECDSA/Ed25519, PEM files, truncated blobs).
+static bool sftpOpenSshRsaToPem(const std::string& keyText,std::string& pem,std::string& pubLine){
+    static const char* BEGIN="-----BEGIN OPENSSH PRIVATE KEY-----";
+    static const char* END="-----END OPENSSH PRIVATE KEY-----";
+    size_t b=keyText.find(BEGIN);
+    if(b==std::string::npos) return false;
+    b+=strlen(BEGIN);
+    size_t e=keyText.find(END,b);
+    if(e==std::string::npos) return false;
+    std::string blob=sftpB64Decode(keyText.substr(b,e-b));
+    if(blob.size()<15||memcmp(blob.data(),"openssh-key-v1",14)!=0||blob[14]!=0) return false;
+    size_t p=15; bool bad=false;
+    auto u32=[&]()->uint32_t{
+        if(p+4>blob.size()){ bad=true; return 0; }
+        uint32_t v=((unsigned char)blob[p]<<24)|((unsigned char)blob[p+1]<<16)|
+                   ((unsigned char)blob[p+2]<<8)|(unsigned char)blob[p+3];
+        p+=4; return v;
+    };
+    auto str=[&]()->std::string{
+        uint32_t n=u32();
+        if(bad||p+n>blob.size()){ bad=true; return std::string(); }
+        std::string r=blob.substr(p,n); p+=n; return r;
+    };
+    std::string cipher=str(), kdf=str(); str();   // kdfoptions
+    if(bad||cipher!="none"||kdf!="none") return false;
+    if(u32()!=1) return false;                   // exactly one key
+    std::string pubBlob=str();
+    std::string priv=str();
+    if(bad||pubBlob.empty()||priv.empty()) return false;
+    size_t q=0;
+    auto pu32=[&]()->uint32_t{
+        if(q+4>priv.size()){ bad=true; return 0; }
+        uint32_t v=((unsigned char)priv[q]<<24)|((unsigned char)priv[q+1]<<16)|
+                   ((unsigned char)priv[q+2]<<8)|(unsigned char)priv[q+3];
+        q+=4; return v;
+    };
+    auto pstr=[&]()->std::string{
+        uint32_t n=pu32();
+        if(bad||q+n>priv.size()){ bad=true; return std::string(); }
+        std::string r=priv.substr(q,n); q+=n; return r;
+    };
+    pu32(); pu32();                              // check ints
+    std::string keyType=pstr();
+    if(bad||keyType!="ssh-rsa") return false;
+    auto mp=[&]()->SftpBig{ std::string s=pstr(); return SftpBig(s.begin(),s.end()); };
+    SftpBig n=mp(),ee=mp(),d=mp(),iqmp=mp(),pp=mp(),qq=mp();
+    std::string comment=pstr();
+    if(bad||n.empty()||ee.empty()||d.empty()||pp.empty()||qq.empty()) return false;
+    // PKCS#1 needs the CRT exponents libssh2 does not store in the blob.
+    SftpBig pm1=pp,qm1=qq;
+    pm1.back()-=1; qm1.back()-=1;
+    SftpBig dmp1=sftpBigMod(d,pm1), dmq1=sftpBigMod(d,qm1);
+    std::string body;
+    sftpDerInt(body,SftpBig(1,0));
+    sftpDerInt(body,n); sftpDerInt(body,ee); sftpDerInt(body,d);
+    sftpDerInt(body,pp); sftpDerInt(body,qq);
+    sftpDerInt(body,dmp1); sftpDerInt(body,dmq1); sftpDerInt(body,iqmp);
+    std::string der; der.push_back((char)0x30);
+    sftpDerLen(der,body.size());
+    der.append(body);
+    std::string b64=sftpB64Encode((const unsigned char*)der.data(),der.size());
+    pem="-----BEGIN RSA PRIVATE KEY-----\n";
+    for(size_t i=0;i<b64.size();i+=64) pem+=b64.substr(i,64)+"\n";
+    pem+="-----END RSA PRIVATE KEY-----\n";
+    // One-line OpenSSH public key built from the blob embedded in the file.
+    pubLine=keyType+" "+sftpB64Encode((const unsigned char*)pubBlob.data(),pubBlob.size());
+    if(!comment.empty()) pubLine+=" "+comment;
+    pubLine+="\n";
+    return true;
+}
+static bool sftpLoadOpenSshRsaKey(const std::string& keyPath,std::string& pem,std::string& pubLine){
+    HANDLE f=CreateFileW(utf8ToWide(keyPath).c_str(),GENERIC_READ,FILE_SHARE_READ,
+                         nullptr,OPEN_EXISTING,FILE_FLAG_SEQUENTIAL_SCAN,nullptr);
+    if(f==INVALID_HANDLE_VALUE) return false;
+    std::string text; char buf[4096]; DWORD got=0;
+    while(ReadFile(f,buf,sizeof(buf),&got,nullptr)&&got>0) text.append(buf,got);
+    CloseHandle(f);
+    return sftpOpenSshRsaToPem(text,pem,pubLine);
+}
+
 // Authenticate `sess` as an explicit account. Parameterised so the jump host and
 // the target can use different credentials (P0: the old code always authenticated
 // with the TARGET user/password, leaking the target password to the jump host).
@@ -231,11 +472,16 @@ static SOCKET sftpTcpConnect(const std::string& host, int port, std::string& why
 // exposes no PKCS#11 API, so we fall back to key/password auth.
 static bool sftpAuthAs(LIBSSH2_SESSION* sess, const std::string& user, const std::string& pass,
                        bool useKey, const std::string& keyPath, const std::string& certPath,
-                       std::string& why){
+                       std::string& why, HWND hwnd){
+    SftpAuthUiCtx uiCtx; uiCtx.hwnd=hwnd;
+    SftpAuthUiGuard uiGuard(&uiCtx);
     bool usePass = !useKey && !pass.empty();
+    dbgLine("SFTP-AUTH","user="+user+" useKey="+std::to_string((int)useKey)+
+            " keyPath=["+keyPath+"] cert=["+certPath+"] passlen="+std::to_string(pass.size()));
     if(usePass){
-        if(libssh2_userauth_password(sess, user.c_str(), pass.c_str()) == 0)
-            return true;
+        int rc=libssh2_userauth_password(sess, user.c_str(), pass.c_str());
+        dbgLine("SFTP-AUTH","password rc="+std::to_string(rc)+" err="+sftpLastErr(sess));
+        if(rc == 0) return true;
         // fall through to key auth if password failed
     }
     if(useKey && !keyPath.empty()){
@@ -243,23 +489,49 @@ static bool sftpAuthAs(LIBSSH2_SESSION* sess, const std::string& user, const std
         // (cert-v01, e.g. id_ed25519-cert.pub) is passed as the public-key file
         // with keyPath as the private key; libssh2 signs with the certificate.
         if(!certPath.empty()){
-            if(libssh2_userauth_publickey_fromfile(sess, user.c_str(),
-                    certPath.c_str(), keyPath.c_str(), nullptr) == 0)
-                return true;
+            int rc=libssh2_userauth_publickey_fromfile(sess, user.c_str(),
+                    certPath.c_str(), keyPath.c_str(), nullptr);
+            dbgLine("SFTP-AUTH","cert pubkey rc="+std::to_string(rc)+" err="+sftpLastErr(sess));
+            if(rc == 0) return true;
             // Fall through: some servers expect plain key auth even with a cert.
         }
-        if(libssh2_userauth_publickey_fromfile(sess, user.c_str(),
-                keyPath.c_str(), keyPath.c_str(), nullptr) == 0)
-            return true;
+        std::string pem, pubLine;
+        if(sftpLoadOpenSshRsaKey(keyPath, pem, pubLine)){
+            int rc=libssh2_userauth_publickey_frommemory(sess, user.c_str(), user.size(),
+                    pubLine.data(), pubLine.size(), pem.data(), pem.size(), nullptr);
+            dbgLine("SFTP-AUTH","openssh pubkey rc="+std::to_string(rc)+" err="+sftpLastErr(sess));
+            if(rc == 0) return true;
+        } else {
+            // PEM private key: libssh2 cannot derive the public key from a PKCS#1
+            // blob, so prefer the companion .pub file when it exists.
+            std::string pubPath=keyPath+".pub";
+            std::wstring pubW=utf8ToWide(pubPath);
+            const char* pubUse=(GetFileAttributesW(pubW.c_str())!=INVALID_FILE_ATTRIBUTES)
+                               ? pubPath.c_str() : keyPath.c_str();
+            int rc=libssh2_userauth_publickey_fromfile(sess, user.c_str(),
+                    pubUse, keyPath.c_str(), nullptr);
+            dbgLine("SFTP-AUTH","pubkey rc="+std::to_string(rc)+" err="+sftpLastErr(sess));
+            if(rc == 0) return true;
+        }
     }
-    why = "authentication failed (" + sftpLastErr(sess) + ")";
+    // MFA fallback. Servers with `AuthenticationMethods password,keyboard-interactive`
+    // report the password step as a libssh2 failure, then immediately issue the
+    // OTP prompts. Try keyboard-interactive exactly once, never pre-query
+    // userauth_list (craftShell puzzle 11/18: it desyncs some banners).
+    if(!libssh2_userauth_authenticated(sess))
+        libssh2_userauth_keyboard_interactive_ex(sess,user.c_str(),
+            (unsigned int)user.size(),sftpKbdCb);
+    if(libssh2_userauth_authenticated(sess)) return true;
+    if(uiCtx.cancelled) why="MFA input cancelled by user";
+    else if(uiCtx.challenged) why="MFA authentication failed";
+    else why="authentication failed (" + sftpLastErr(sess) + ")";
     return false;
 }
 
 // Authenticate the target session with the per-tab auth snapshot (B-11).
-static bool sftpAuth(LIBSSH2_SESSION* sess, std::string& why){
+static bool sftpAuth(LIBSSH2_SESSION* sess, std::string& why, HWND hwnd){
     const TabCtx& tc=curCtx();
-    return sftpAuthAs(sess, g_sftp.user, g_sftp.pass, tc.useKey, tc.keyPath, tc.certPath, why);
+    return sftpAuthAs(sess, g_sftp.user, g_sftp.pass, tc.useKey, tc.keyPath, tc.certPath, why, hwnd);
 }
 
 // Connect (or reconnect) the persistent SFTP session. Returns true if a live
@@ -330,7 +602,7 @@ static bool sftpConnect(HWND hwnd, std::string& why){
             if(!sftpAuthAs(jSess, jUser, jPass,
                            sameAcct && jc.useKey,
                            sameAcct ? jc.keyPath  : std::string(),
-                           sameAcct ? jc.certPath : std::string(), why)){
+                           sameAcct ? jc.certPath : std::string(), why, hwnd)){
                 libssh2_session_disconnect_ex(jSess, SSH_DISCONNECT_BY_APPLICATION, "jump auth failed", "");
                 libssh2_session_free(jSess); closesocket(s); sftpCsUnlock(); return false;
             }
@@ -404,7 +676,7 @@ static bool sftpConnect(HWND hwnd, std::string& why){
           } }
         dbgLine("SFTP-CONN","host key ok, authenticating");
     }
-    if(!sftpAuth(sess, why)){
+    if(!sftpAuth(sess, why, hwnd)){
         dbgLine("SFTP-CONN","auth failed: "+why);
         libssh2_session_disconnect_ex(sess, SSH_DISCONNECT_BY_APPLICATION, "auth failed", "");
         libssh2_session_free(sess);
@@ -431,7 +703,13 @@ static bool sftpConnect(HWND hwnd, std::string& why){
         sftpCsUnlock(); return false;
     }
     g_sftp.sock = s; g_sftp.sess = sess; g_sftp.sftp = sftp;
-    g_sftp.jumpSess = g_sftp.jumpCtx.jumpSess; g_sftp.jumpCh = g_sftp.jumpCtx.jumpCh; g_sftp.jumpSock = s;
+    g_sftp.jumpSess = g_sftp.jumpCtx.jumpSess; g_sftp.jumpCh = g_sftp.jumpCtx.jumpCh;
+    // P0#5: `s` is the single TCP socket that backs the session. With ProxyJump
+    // it is the socket to the jump host, but the target session is carried over
+    // a direct-tcpip channel on that same socket, so there is only ONE handle to
+    // own. Storing it in jumpSock as well made sftpDisconnect() close it twice
+    // and could close an unrelated socket that reused the handle value.
+    g_sftp.jumpSock = INVALID_SOCKET;
     g_sftp.connected = true;
     dbgLine("SFTP-CONN","connected OK, host="+g_sftp.host+":"+std::to_string(g_sftp.port));
     // P-07: enable libssh2 keep-alive so a long-idle session is kept alive at the
@@ -461,6 +739,17 @@ static void sftpDisconnect(){
     if(g_sftp.jumpSock != INVALID_SOCKET){ closesocket(g_sftp.jumpSock); g_sftp.jumpSock = INVALID_SOCKET; }
     g_sftp.connected = false;
     sftpCsUnlock();
+}
+
+// P0#15: SSH transport keep-alive. Called on the worker thread only — the old
+// UI-timer path held sftpCsLock() on the UI thread and froze the window while a
+// transfer owned the session. TryEnter skips the tick instead of waiting.
+static void sftpKeepAlive(){
+    if(!g_sftp.connected || !g_sftp.sess) return;
+    if(!TryEnterCriticalSection(&g_sftp.cs)) return;   // transfer in progress
+    int secsNext=0;
+    libssh2_keepalive_send(g_sftp.sess,&secsNext);
+    LeaveCriticalSection(&g_sftp.cs);
 }
 
 // Connectivity/auth probe with a human-readable reason (kept name for callers).
@@ -540,17 +829,29 @@ static bool sftpList(HWND hwnd, const std::string& rdir, std::vector<FileInfo>& 
     return ok;
 }
 
+// Stat through the same per-tab libssh2 lock as all other session calls.
+static bool sftpStat(const std::string& path, LIBSSH2_SFTP_ATTRIBUTES& a){
+    if(!g_sftp.sftp) return false;
+    sftpCsLock();
+    int rc=libssh2_sftp_stat(g_sftp.sftp,path.c_str(),&a);
+    sftpCsUnlock();
+    return rc==0;
+}
+
 // T-03/T-09: download with optional resume and progress. `taskId` is the queue
 // row id (0 = no progress reporting). `knownSize` is the remote file size when
 // known (0 = unknown); used to build the progress denominator.
 static bool sftpGet(HWND hwnd, const std::string& rfile, const std::string& lfile,
-                    const std::string& name, int taskId = 0, unsigned long long knownSize = 0) {
-    if(!sftpNameSafe(rfile) || !sftpNameSafe(lfile)){ postLog(hwnd, "SFTP: unsafe path"); return false; }
+                    const std::string& name, int taskId = 0, unsigned long long knownSize = 0,
+                    int existMode = 0) {
+    if(!sftpNameSafe(rfile) || !sftpNameSafe(lfile)){ postLog(hwnd, "SFTP: unsafe path"); setXferErr(S_R_UNSAFE, rfile); return false; }
     std::string why;
-    if(!sftpConnect(hwnd, why)){ postLog(hwnd, "SFTP download: not connected (" + why + ")"); return false; }
+    if(!sftpConnect(hwnd, why)){ postLog(hwnd, "SFTP download: not connected (" + why + ")"); setXferErr(S_R_NOTCONN, why); return false; }
     // Determine remote size (for progress + resume) via stat.
     unsigned long long tsize = knownSize;
-    bool resume = g_resume != 0;
+    bool resume = existMode==XFER_EXIST_RESUME ||
+                  (existMode==XFER_EXIST_DEFAULT && g_resume != 0);
+    if(existMode==XFER_EXIST_OVERWRITE) resume=false;
     unsigned long long offset = 0;
     if(resume){
         WIN32_FILE_ATTRIBUTE_DATA fa{};
@@ -561,17 +862,23 @@ static bool sftpGet(HWND hwnd, const std::string& rfile, const std::string& lfil
     }
     if(!tsize){
         LIBSSH2_SFTP_ATTRIBUTES a{};
-        if(libssh2_sftp_stat(g_sftp.sftp, rfile.c_str(), &a) == 0) tsize = a.filesize;
+        // H-12: libssh2_sftp_stat touches the same session as the transfer
+        // threads, so it must hold sftpCsLock just like every other call.
+        if(sftpStat(rfile,a)) tsize = a.filesize;
     }
-    if(offset >= tsize && tsize) offset = 0;   // nothing to resume / complete
+    if(offset && tsize && offset>=tsize) offset=0;
+    if(offset && !tsize){
+        postLog(hwnd,"SFTP: remote size unavailable; restarting download from scratch");
+        offset=0;
+    }
 
     sftpCsLock();
     unsigned long flags = LIBSSH2_FXF_READ;
     LIBSSH2_SFTP_HANDLE* fh = libssh2_sftp_open(g_sftp.sftp, rfile.c_str(), flags, 0);
-    if(!fh){ postLog(hwnd, "SFTP download: cannot open " + rfile + " (" + sftpLastErr(g_sftp.sess) + ")"); sftpCsUnlock(); return false; }
+    if(!fh){ postLog(hwnd, "SFTP download: cannot open " + rfile + " (" + sftpLastErr(g_sftp.sess) + ")"); setXferErr(S_R_REMOTEOPEN, sftpLastErr(g_sftp.sess)); sftpCsUnlock(); return false; }
     if(offset) libssh2_sftp_seek64(fh, offset);
-    FILE* fp = fopen(lfile.c_str(), offset ? "ab" : "wb");
-    if(!fp){ libssh2_sftp_close_handle(fh); postLog(hwnd, "SFTP download: cannot write " + lfile); sftpCsUnlock(); return false; }
+    FILE* fp = _wfopen(utf8ToWide(lfile).c_str(), offset ? L"ab" : L"wb");
+    if(!fp){ libssh2_sftp_close_handle(fh); postLog(hwnd, "SFTP download: cannot write " + lfile); setXferErr(localDirWritable(lfile)?S_R_LOCALCREATE:S_R_LOCALNOWRITE); sftpCsUnlock(); return false; }
     char buf[65536];
     unsigned long long done = offset, fileBytes = 0;
     DWORD t0 = GetTickCount(), lastPost = 0;
@@ -582,8 +889,8 @@ static bool sftpGet(HWND hwnd, const std::string& rfile, const std::string& lfil
         if(cancelPending(csnap)){ cancelled = true; break; }
         ssize_t n = libssh2_sftp_read(fh, buf, sizeof(buf));
         if(n == 0) break;
-        if(n < 0){ ok = false; postLog(hwnd, "SFTP download: read error " + sftpLastErr(g_sftp.sess)); break; }
-        if(fwrite(buf, 1, (size_t)n, fp) != (size_t)n){ ok = false; postLog(hwnd, "SFTP download: write failed (disk full?)"); break; }
+        if(n < 0){ ok = false; postLog(hwnd, "SFTP download: read error " + sftpLastErr(g_sftp.sess)); setXferErr(S_R_REMOTEREAD, sftpLastErr(g_sftp.sess)); break; }
+        if(fwrite(buf, 1, (size_t)n, fp) != (size_t)n){ ok = false; postLog(hwnd, "SFTP download: write failed (disk full?)"); setXferErr(S_R_LOCALWRITE); break; }
         done += (unsigned long long)n; fileBytes += (unsigned long long)n;
         rateLimitThrottle((unsigned long long)n);   // I-14 aggregate KB/s cap
         DWORD now = GetTickCount();
@@ -594,10 +901,19 @@ static bool sftpGet(HWND hwnd, const std::string& rfile, const std::string& lfil
             postProg(hwnd, taskId, done, tsize, kb);
         }
     }
-    fclose(fp);
-    libssh2_sftp_close_handle(fh);
+    int writeErr=ferror(fp);
+    if(fclose(fp)!=0) writeErr=1;
+    int closeRc=libssh2_sftp_close_handle(fh);
+    if(closeRc<0){ ok=false; setXferErr(S_R_REMOTEREAD, sftpLastErr(g_sftp.sess)); }
+    if(writeErr){ ok=false; setXferErr(S_R_LOCALWRITE); }
     sftpCsUnlock();
-    if(cancelled){ postLog(hwnd, "SFTP download cancelled: " + name); ok = false; }
+    if(cancelled){ postLog(hwnd, "SFTP download cancelled: " + name); setXferErr(S_R_CANCELLED); ok = false; }
+    if(ok && tsize && done!=tsize){
+        postLog(hwnd,"SFTP download size mismatch: expected "+std::to_string(tsize)+", got "+std::to_string(done));
+        setXferErr(S_R_SIZEMISMATCH, std::to_string(done)+"/"+std::to_string(tsize));
+        ok=false;
+    }
+    if(!ok && !cancelled) postLog(hwnd,"SFTP download incomplete: "+name);
     if(ok){
         char sp[64]; double secs=(GetTickCount()-t0)/1000.0;
         if(secs>0.01) sprintf(sp," at %.1f KB/s",fileBytes/1024.0/secs); else sp[0]=0;
@@ -608,18 +924,21 @@ static bool sftpGet(HWND hwnd, const std::string& rfile, const std::string& lfil
 
 // T-03: upload with optional resume (APPE-like via seek on remote handle).
 static bool sftpPut(HWND hwnd, const std::string& lfile, const std::string& rfile,
-                    const std::string& name, int taskId = 0, unsigned long long knownRemote = 0) {
-    if(!sftpNameSafe(rfile) || !sftpNameSafe(lfile)){ postLog(hwnd, "SFTP: unsafe path"); return false; }
+                    const std::string& name, int taskId = 0, unsigned long long knownRemote = 0,
+                    int existMode = 0) {
+    if(!sftpNameSafe(rfile) || !sftpNameSafe(lfile)){ postLog(hwnd, "SFTP: unsafe path"); setXferErr(S_R_UNSAFE, rfile); return false; }
     std::string why;
-    if(!sftpConnect(hwnd, why)){ postLog(hwnd, "SFTP upload: not connected (" + why + ")"); return false; }
-    FILE* fp = fopen(lfile.c_str(), "rb");
-    if(!fp){ postLog(hwnd, "SFTP upload: cannot read " + lfile); return false; }
+    if(!sftpConnect(hwnd, why)){ postLog(hwnd, "SFTP upload: not connected (" + why + ")"); setXferErr(S_R_NOTCONN, why); return false; }
+    FILE* fp = _wfopen(utf8ToWide(lfile).c_str(), L"rb");
+    if(!fp){ postLog(hwnd, "SFTP upload: cannot read " + lfile); setXferErr(S_R_NOSRC); return false; }
     _fseeki64(fp, 0, SEEK_END);
     __int64 fsz64 = _ftelli64(fp);
     if(fsz64 < 0) fsz64 = 0;
     unsigned long long fsz = (unsigned long long)fsz64;
     unsigned long long offset = 0;
-    bool resume = g_resume != 0;
+    bool resume = existMode==XFER_EXIST_RESUME ||
+                  (existMode==XFER_EXIST_DEFAULT && g_resume != 0);
+    if(existMode==XFER_EXIST_OVERWRITE) resume=false;
     if(resume && knownRemote > 0 && knownRemote < fsz){
         offset = knownRemote;
         _fseeki64(fp, (__int64)offset, SEEK_SET);
@@ -637,11 +956,12 @@ static bool sftpPut(HWND hwnd, const std::string& lfile, const std::string& rfil
       if(!sftpEnsureRemoteParentLocked(parent)){
           fclose(fp);
           postLog(hwnd, "SFTP upload: cannot create remote parent " + parent + " (" + sftpLastErr(g_sftp.sess) + ")");
+          setXferErr(S_R_REMOTEOPEN, parent);
           sftpCsUnlock(); return false;
       } }
     unsigned long flags = LIBSSH2_FXF_WRITE | LIBSSH2_FXF_CREAT | (offset ? 0 : LIBSSH2_FXF_TRUNC);
     LIBSSH2_SFTP_HANDLE* fh = libssh2_sftp_open(g_sftp.sftp, rfile.c_str(), flags, 0644);
-    if(!fh){ fclose(fp); postLog(hwnd, "SFTP upload: cannot open " + rfile + " (" + sftpLastErr(g_sftp.sess) + ")"); sftpCsUnlock(); return false; }
+    if(!fh){ fclose(fp); postLog(hwnd, "SFTP upload: cannot open " + rfile + " (" + sftpLastErr(g_sftp.sess) + ")"); setXferErr(S_R_REMOTEOPEN, sftpLastErr(g_sftp.sess)); sftpCsUnlock(); return false; }
     if(offset) libssh2_sftp_seek64(fh, offset);
     char buf[65536];
     unsigned long long done = offset, uploadBytes = 0;
@@ -655,7 +975,7 @@ static bool sftpPut(HWND hwnd, const std::string& lfile, const std::string& rfil
         size_t off = 0;
         while(off < n){
             ssize_t w = libssh2_sftp_write(fh, buf + off, n - off);
-            if(w < 0){ ok = false; postLog(hwnd, "SFTP upload: write error " + sftpLastErr(g_sftp.sess)); break; }
+            if(w < 0){ ok = false; postLog(hwnd, "SFTP upload: write error " + sftpLastErr(g_sftp.sess)); setXferErr(S_R_REMOTEWRITE, sftpLastErr(g_sftp.sess)); break; }
             off += (size_t)w;
         }
         if(!ok) break;
@@ -669,10 +989,21 @@ static bool sftpPut(HWND hwnd, const std::string& lfile, const std::string& rfil
             postProg(hwnd, taskId, done, fsz, kb);
         }
     }
+    if(ferror(fp)){ ok=false; postLog(hwnd,"SFTP upload: local file read error"); setXferErr(S_R_NOSRC); }
     fclose(fp);
-    libssh2_sftp_close_handle(fh);
+    int closeRc=libssh2_sftp_close_handle(fh);
+    if(closeRc<0){ ok=false; setXferErr(S_R_REMOTEWRITE, sftpLastErr(g_sftp.sess)); }
     sftpCsUnlock();
-    if(cancelled){ postLog(hwnd, "SFTP upload cancelled: " + name); ok = false; }
+    if(cancelled){ postLog(hwnd, "SFTP upload cancelled: " + name); setXferErr(S_R_CANCELLED); ok = false; }
+    if(ok && fsz){
+        LIBSSH2_SFTP_ATTRIBUTES a{};
+        if(sftpStat(rfile,a) && a.filesize != offset+uploadBytes){
+            postLog(hwnd,"SFTP upload size mismatch: expected "+std::to_string(offset+uploadBytes)+
+                    ", server has "+std::to_string((unsigned long long)a.filesize));
+            setXferErr(S_R_SIZEMISMATCH, std::to_string(offset+uploadBytes)+"/"+std::to_string((unsigned long long)a.filesize));
+            ok=false;
+        }
+    }
     if(ok){
         char sp[64]; double secs=(GetTickCount()-t0)/1000.0;
         if(secs>0.01) sprintf(sp," at %.1f KB/s",uploadBytes/1024.0/secs); else sp[0]=0;
@@ -747,30 +1078,38 @@ static bool sftpDelete(HWND hwnd, const std::string& path) {
                  ((a.permissions & LIBSSH2_SFTP_S_IFMT) == LIBSSH2_SFTP_S_IFDIR);
     if(isDir){
         struct RecDelete {
-            static bool rm(LIBSSH2_SFTP* sf, const std::string& dir){
+            static bool rm(LIBSSH2_SFTP* sf, const std::string& dir, int depth){
+                // H-13: bound recursion and never follow a symlink into an
+                // arbitrary subtree — unlink the link itself instead.
+                if(depth > 64) return false;
+                LIBSSH2_SFTP_ATTRIBUTES la{};
+                if(libssh2_sftp_lstat(sf, dir.c_str(), &la) == 0 &&
+                   (la.permissions & LIBSSH2_SFTP_S_IFMT) == LIBSSH2_SFTP_S_IFLNK)
+                    return libssh2_sftp_unlink(sf, dir.c_str()) == 0;
                 LIBSSH2_SFTP_HANDLE* dh = libssh2_sftp_opendir(sf, dir.c_str());
-                if(dh){
-                    char namebuf[512];
+                if(!dh) return false;
+                bool ok = true;
+                char namebuf[4096];
+                for(;;){
                     LIBSSH2_SFTP_ATTRIBUTES a{};
-                    for(;;){
-                        int rc = libssh2_sftp_readdir_ex(dh, namebuf, sizeof(namebuf), nullptr, 0, &a);
-                        if(rc <= 0) break;
-                        std::string n(namebuf, (size_t)rc);
-                        if(n.empty() || n == "." || n == "..") continue;
-                        bool childDir = (a.permissions & LIBSSH2_SFTP_S_IFMT) == LIBSSH2_SFTP_S_IFDIR;
-                        std::string child = dir;
-                        if(child.empty() || child.back() != '/') child += '/';
-                        child += n;
-                        if(childDir) rm(sf, child);
-                        else libssh2_sftp_unlink(sf, child.c_str());
-                    }
-                    libssh2_sftp_closedir(dh);
+                    int rc = libssh2_sftp_readdir_ex(dh, namebuf, sizeof(namebuf), nullptr, 0, &a);
+                    if(rc == 0) break;               // end of directory
+                    if(rc < 0){ ok = false; break; } // H-13: never silently stop
+                    std::string n(namebuf, (size_t)rc);
+                    if(n.empty() || n == "." || n == "..") continue;
+                    bool childDir = (a.permissions & LIBSSH2_SFTP_S_IFMT) == LIBSSH2_SFTP_S_IFDIR;
+                    std::string child = dir;
+                    if(child.empty() || child.back() != '/') child += '/';
+                    child += n;
+                    if(childDir){ if(!rm(sf, child, depth+1)) ok = false; }
+                    else if(libssh2_sftp_unlink(sf, child.c_str()) != 0) ok = false;
                 }
-                libssh2_sftp_rmdir(sf, dir.c_str());
-                return true;
+                libssh2_sftp_closedir(dh);
+                if(libssh2_sftp_rmdir(sf, dir.c_str()) != 0) ok = false;
+                return ok;
             }
         };
-        ok = RecDelete::rm(g_sftp.sftp, path);
+        ok = RecDelete::rm(g_sftp.sftp, path, 0);
     } else {
         ok = (libssh2_sftp_unlink(g_sftp.sftp, path.c_str()) == 0);
     }

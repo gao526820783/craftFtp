@@ -266,6 +266,7 @@ static void sessionConnect(int idx) {
       t.socksPass = g_cfgSocksPass; t.socksExclude = g_cfgSocksExclude;
       if (!s.keyPath.empty()) { t.keyPath = s.keyPath; t.useKey = 1; }
       if (!s.jumpHost.empty()) { t.jumpHost = s.jumpHost; t.jumpUser = s.jumpUser; t.jumpPass = s.jumpPass; }
+      if (s.jumpPort > 0) t.jumpPort = s.jumpPort;   // per-session bastion port wins
     }
     // S-03: if the session references an authentication profile, the profile's
     // auth variables override the session's own credentials (host/port/proto
@@ -283,6 +284,9 @@ static void sessionConnect(int idx) {
         }
     }
     saveAppSettings();
+    // The tab shows the session it hosts (Xftp 1:1); the default tab is「桌面」
+    // only while it has never opened a session.
+    if (curCtx().name != s.name) { curCtx().name = s.name; tabBarRefresh(); }
     SetWindowTextW(g_remPath, L"/");
     // B-11: mark this connect as session-driven so WC_CONNECT keeps the auth
     // snapshot sessionConnect just applied (session key/jump overrides).

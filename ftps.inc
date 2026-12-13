@@ -137,11 +137,25 @@ static bool certTrusted(PCCERT_CONTEXT cert, std::string& why) {
         why = "cannot build certificate chain";
         return false;
     }
-    bool ok = true;
-    if (chain->TrustStatus.dwErrorStatus & CERT_TRUST_IS_UNTRUSTED_ROOT) { ok = false; why = "untrusted root CA"; }
-    if (chain->TrustStatus.dwErrorStatus & CERT_TRUST_IS_PARTIAL_CHAIN)  { ok = false; why = "incomplete chain"; }
-    if (chain->TrustStatus.dwErrorStatus & CERT_TRUST_IS_NOT_TIME_VALID) { ok = false; why = "certificate expired or not yet valid"; }
-    if (chain->TrustStatus.dwErrorStatus & CERT_TRUST_IS_REVOKED)        { ok = false; why = "certificate revoked"; }
+    // H-: checking only four error bits let a chain with an invalid signature,
+    // bad name constraints or an unsupported critical extension through. Revocation
+    // status UNKNOWN is still tolerated (offline CRL) — that bit is not in `fatal`.
+    const DWORD errs = chain->TrustStatus.dwErrorStatus;
+    const DWORD fatal = CERT_TRUST_IS_UNTRUSTED_ROOT | CERT_TRUST_IS_PARTIAL_CHAIN |
+        CERT_TRUST_IS_NOT_TIME_VALID | CERT_TRUST_IS_REVOKED |
+        CERT_TRUST_IS_NOT_SIGNATURE_VALID | CERT_TRUST_INVALID_NAME_CONSTRAINTS |
+        CERT_TRUST_IS_NOT_VALID_FOR_USAGE | CERT_TRUST_HAS_NOT_SUPPORTED_CRITICAL_EXT;
+    bool ok = (errs & fatal) == 0;
+    if (!ok) {
+        if      (errs & CERT_TRUST_IS_NOT_SIGNATURE_VALID)        why = "invalid certificate signature";
+        else if (errs & CERT_TRUST_INVALID_NAME_CONSTRAINTS)      why = "invalid name constraints";
+        else if (errs & CERT_TRUST_IS_NOT_VALID_FOR_USAGE)        why = "certificate not valid for this usage";
+        else if (errs & CERT_TRUST_HAS_NOT_SUPPORTED_CRITICAL_EXT) why = "unsupported critical extension";
+        else if (errs & CERT_TRUST_IS_REVOKED)                    why = "certificate revoked";
+        else if (errs & CERT_TRUST_IS_NOT_TIME_VALID)             why = "certificate expired or not yet valid";
+        else if (errs & CERT_TRUST_IS_PARTIAL_CHAIN)              why = "incomplete chain";
+        else                                                      why = "untrusted root CA";
+    }
     CertFreeCertificateChain(chain);
     return ok;
 }
@@ -155,12 +169,16 @@ struct TlsChannel {
     SecPkgContext_StreamSizes streamSizes{};   // valid once handshake() succeeds
     std::string raw;      // encrypted bytes received but not yet decrypted
     std::string plain;    // decrypted bytes not yet consumed
+    bool eof=false;       // TLS close_notify received; do not treat as socket error
+    // P-: DecryptMessage rewrites its input in place. Reuse one scratch buffer
+    // instead of allocating a fresh vector for every 16 KiB record.
+    std::vector<char> decBuf;
     std::string host;
 
     void reset() {
         if (haveCtx) { DeleteSecurityContext(&ctx); haveCtx = false; }
         if (haveCred) { FreeCredentialsHandle(&cred); haveCred = false; }
-        ready = false; raw.clear(); plain.clear();
+        ready = false; eof=false; raw.clear(); plain.clear();
     }
     bool active() const { return ready; }
 
@@ -249,7 +267,10 @@ struct TlsChannel {
             ss = InitializeSecurityContextW(&cred, haveCtx ? &ctx : nullptr, targetName,
                 reqFlags, 0, 0, needInput ? &inDesc : nullptr, 0,
                 haveCtx ? nullptr : &ctx, &outDesc, &flags, nullptr);
-            haveCtx = true;
+            // Only mark the handle valid after Schannel actually created or
+            // advanced the context. A failed first call must retry with
+            // phNewContext (&ctx), not with an uninitialised phContext.
+            if (ss == SEC_E_OK || ss == SEC_I_CONTINUE_NEEDED) haveCtx = true;
             needInput = true;
 
             if (outBuf[0].cbBuffer && outBuf[0].pvBuffer) {
@@ -263,17 +284,23 @@ struct TlsChannel {
                 FreeContextBuffer(outBuf[0].pvBuffer);
             }
             // Consume exactly the bytes Schannel processed; keep the remainder.
-            // IMPORTANT: do NOT raw.clear() on SEC_E_OK — the caller (pump) relies
-            // on leftover EXTRA bytes surviving so it can re-decrypt the record
-            // that triggered the renegotiation. Only drop what Schannel consumed.
+            // No SECBUFFER_EXTRA means Schannel consumed the whole input, so the
+            // buffer must be emptied — on SEC_E_OK as well. Keeping the server's
+            // already-processed ChangeCipherSpec + Finished in `raw` made pump()
+            // re-feed them: DecryptMessage answered SEC_E_INVALID_TOKEN, and
+            // routing them back to ISC started a bogus renegotiation that the
+            // peer refused (SEC_I_NO_RENEGOTIATION) and then dropped the session.
             if (inBuf[1].BufferType == SECBUFFER_EXTRA && inBuf[1].cbBuffer) {
                 size_t keep = inBuf[1].cbBuffer;
+                if (keep > raw.size()) keep = raw.size();
                 raw.erase(0, raw.size() - keep);
-            } else if (ss != SEC_E_INCOMPLETE_MESSAGE && ss != SEC_E_OK) {
+            } else if (ss != SEC_E_INCOMPLETE_MESSAGE) {
                 raw.clear();
             }
             needMore = (ss == SEC_E_INCOMPLETE_MESSAGE);
             if (ss == SEC_E_INCOMPLETE_MESSAGE) continue;
+            // SEC_E_OK: the context is established. Anything left in `raw` is
+            // post-handshake data that belongs to DecryptMessage, not to ISC.
             if (ss == SEC_E_OK) break;
             if (ss == SEC_I_CONTINUE_NEEDED) continue;
             err = secErr("TLS handshake", ss);
@@ -437,7 +464,7 @@ struct TlsChannel {
     // Decrypt one buffered record. DecryptMessage rewrites the buffer with the
     // plaintext in place, so the input must be a private, writable copy.
     int pump() {
-        if (!ready) return -1;
+        if (!ready || eof) return eof?0:-1;
         for (int attempts = 0; attempts < 64; ++attempts) {
             // Read whatever is available up front. Schannel's stream-mode
             // DecryptMessage can consume a whole CCS+Finished transition (and
@@ -460,11 +487,12 @@ struct TlsChannel {
             // makes DecryptMessage return SEC_E_INCOMPLETE_MESSAGE forever and
             // deadlocks the first read after the handshake. Feeding everything
             // and recycling unconsumed bytes via SECBUFFER_EXTRA is correct.
-            std::vector<char> buf(raw.begin(), raw.end());
+            decBuf.assign(raw.begin(), raw.end());
+            const std::string wireInput = raw;   // DecryptMessage modifies decBuf in place
             SecBuffer sb[4];
             sb[0].BufferType = SECBUFFER_DATA;
-            sb[0].pvBuffer = buf.data();
-            sb[0].cbBuffer = (ULONG)buf.size();
+            sb[0].pvBuffer = decBuf.data();
+            sb[0].cbBuffer = (ULONG)decBuf.size();
             for (int i = 1; i < 4; ++i) {
                 sb[i].BufferType = SECBUFFER_EMPTY;
                 sb[i].pvBuffer = nullptr;
@@ -473,50 +501,77 @@ struct TlsChannel {
             SecBufferDesc desc{SECBUFFER_VERSION, 4, sb};
             SECURITY_STATUS ss = DecryptMessage(&ctx, &desc, 0, nullptr);
             if (ss != SEC_E_OK && ss != SEC_E_INCOMPLETE_MESSAGE) {
-                char eb[96]; sprintf(eb,"decrypt ss=0x%08X len=%zu",(unsigned)ss,buf.size());
+                char eb[96]; sprintf(eb,"decrypt ss=0x%08X len=%zu",(unsigned)ss,decBuf.size());
                 dbgLine("TLS-pump",eb);
             }
-            // Whatever Schannel did not consume stays in `raw` (via EXTRA).
-            size_t keep = 0;
-            for (int i = 0; i < 4; ++i)
-                if (sb[i].BufferType == SECBUFFER_EXTRA && sb[i].cbBuffer) keep = sb[i].cbBuffer;
-            // Schannel overwrites sb[0].pvBuffer in place with the plaintext of the
-            // record(s) it just consumed. The tail `keep` bytes are ciphertext Schannel
-            // could not yet consume (EXTRA) and must stay in `raw`. Everything before
-            // that tail is now plaintext and must be delivered to the caller.
-            size_t plainBytes = (size_t)sb[0].cbBuffer - keep;
-            if (plainBytes) plain.append(buf.data(), plainBytes);
-            raw.erase(0, raw.size() - keep);
+            // P0#3: handle SEC_E_INCOMPLETE_MESSAGE BEFORE touching sb[0].cbBuffer.
+            // In that state Schannel writes the number of MISSING bytes into
+            // cbBuffer (which may exceed buf.size()) and produces no EXTRA
+            // buffer. The old order underflowed plainBytes, appended heap
+            // garbage as plaintext and erased the half-received ciphertext.
             if (ss == SEC_E_INCOMPLETE_MESSAGE) {
-                // Not enough ciphertext for even one record; read more and retry.
                 char b[16384];
                 int n = readRaw(b, sizeof(b));
                 if (n <= 0) { dbgLine("TLS-Decrypt","incomplete and peer closed"); return -1; }
                 raw.append(b, n);
                 continue;
             }
-            if (ss == SEC_I_CONTEXT_EXPIRED) return -1;
+            // Whatever Schannel did not consume stays in `raw` (via EXTRA).
+            size_t keep = 0;
+            for (int i = 0; i < 4; ++i)
+                if (sb[i].BufferType == SECBUFFER_EXTRA && sb[i].cbBuffer) keep = sb[i].cbBuffer;
+            // On success Schannel splits the record across the output buffers:
+            // SECBUFFER_STREAM_HEADER / SECBUFFER_DATA / SECBUFFER_STREAM_TRAILER.
+            // The plaintext is the SECBUFFER_DATA buffer; sb[0] only holds the
+            // record header (plus the explicit nonce), so reading sb[0] returned
+            // header bytes as "plaintext" and desynced every reply.
+            // SEC_I_RENEGOTIATE can also carry decrypted application data in
+            // SECBUFFER_DATA (the docs explicitly say it may decrypt the message
+            // before reporting the renegotiation), so preserve it too.
+            bool havePlain = (ss == SEC_E_OK || ss == SEC_I_CONTEXT_EXPIRED ||
+                              ss == SEC_I_RENEGOTIATE);
+            if (havePlain) {
+                for (int i = 0; i < 4; ++i)
+                    if (sb[i].BufferType == SECBUFFER_DATA && sb[i].pvBuffer && sb[i].cbBuffer)
+                        plain.append((const char*)sb[i].pvBuffer, sb[i].cbBuffer);
+                if (keep <= raw.size()) raw.erase(0, raw.size() - keep);
+                else raw.clear();
+            }
+            // Not a successful decrypt: leave `raw` untouched, the status-specific
+            // branches below decide whether to renegotiate or fail.
+            if (ss == SEC_I_CONTEXT_EXPIRED) {
+                // SECBUFFER_DATA may contain the final application-data record
+                // preceding close_notify. Return progress first so recvPlain()
+                // consumes those bytes; the next pump() observes eof and
+                // returns a clean end-of-stream.
+                eof=true;
+                return plain.empty()?0:1;
+            }
             // SEC_E_OK (and SEC_I_RENEGOTIATE after the token is handled) — hand back
             // whatever plaintext we accumulated so far. recvPlain() will drive pump()
             // again as long as it still needs more bytes.
-            if (ss == SEC_E_OK) return plain.empty() ? 1 : 1;   // always drove progress
+            if (ss == SEC_E_OK) return 1;   // progress made, plaintext may be short
             if (ss == SEC_I_RENEGOTIATE) {
-                // Schannel delivers the TLS 1.2 session ticket (CCS+Finished+
-                // NewSessionTicket) through DecryptMessage as SEC_I_RENEGOTIATE.
-                // Per DecryptMessage docs, handling is: call
-                // InitializeSecurityContext passing "the modified buffer with its
-                // SecBuffer type set to SECBUFFER_TOKEN". "The modified buffer" is
-                // sb[0] itself — DecryptMessage rewrote its contents in-place to
-                // hold the renegotiation token, and sb[0].cbBuffer now reflects
-                // the token size. We must pass sb[0].pvBuffer/cbBuffer directly;
-                // copying buf before DecryptMessage returned the stale ciphertext.
+                // Schannel returns this for a real renegotiation request and for
+                // post-handshake TLS messages such as a session ticket. After it
+                // is returned, EncryptMessage/DecryptMessage reject the context
+                // until ISC has been driven to completion.
+                //
+                // First ISC call: pass "the same buffer as modified by
+                // DecryptMessage" with type SECBUFFER_TOKEN (Microsoft
+                // DecryptMessage remarks). Do not assume SECBUFFER_EXTRA exists;
+                // on this Windows build a server HelloRequest produced
+                // HEADER 13 / DATA 0 / TRAILER 20 and no EXTRA at all.
                 dbgLine("TLS-pump", std::string("renegotiate: token=") +
                     std::to_string(sb[0].cbBuffer));
-                for (int rr = 0; rr < 64; ++rr) {
+                std::string hsInput = wireInput;
+                bool renegDone = false, renegFailed = false;
+                for (int rr = 0; rr < 64 && !renegDone; ++rr) {
                     SecBuffer oob[1] = {{0, SECBUFFER_TOKEN, nullptr}};
                     SecBufferDesc ood{ SECBUFFER_VERSION, 1, oob };
                     SecBuffer iib[2] = {
-                        {sb[0].cbBuffer, SECBUFFER_TOKEN, sb[0].pvBuffer},
+                        {(ULONG)hsInput.size(), SECBUFFER_TOKEN,
+                         hsInput.empty() ? nullptr : &hsInput[0]},
                         {0, SECBUFFER_EMPTY, nullptr}
                     };
                     SecBufferDesc iid{ SECBUFFER_VERSION, 2, iib };
@@ -531,30 +586,56 @@ struct TlsChannel {
                         while (l > 0) { int sn = send(s, q, l, 0); if (sn <= 0) { FreeContextBuffer(oob[0].pvBuffer); return -1; } q += sn; l -= sn; }
                         FreeContextBuffer(oob[0].pvBuffer);
                     }
-                    // Recycle EXTRA back to raw for the next leg.
-                    size_t ex2 = 0;
-                    if (iib[1].BufferType == SECBUFFER_EXTRA && iib[1].cbBuffer) ex2 = iib[1].cbBuffer;
-                    raw.clear();
-                    if (ex2 && ex2 <= (size_t)sb[0].cbBuffer)
-                        raw.assign((const char*)sb[0].pvBuffer + (sb[0].cbBuffer - ex2), ex2);
-                    if (s2 == SEC_E_OK) { dbgLine("TLS-pump","renegotiate: OK"); break; }
-                    if (s2 == SEC_I_CONTINUE_NEEDED || s2 == SEC_E_INCOMPLETE_MESSAGE) {
-                        char b[16384]; int n = readRaw(b, sizeof(b));
-                        if (n <= 0) { dbgLine("TLS-pump","renegotiate: closed"); return -1; }
-                        // Next leg input is the fresh server bytes; update sb[0].
-                        sb[0].pvBuffer = buf.data();
-                        size_t copy = (size_t)n < buf.size() ? (size_t)n : buf.size();
-                        memcpy(buf.data(), b, copy);
-                        sb[0].cbBuffer = (ULONG)copy;
-                        if ((size_t)n > buf.size()) { raw.append(b + copy, n - copy); }
-                        continue;
+                    // ISC reports unconsumed ciphertext through input buffer 1.
+                    // Keep it for the next round; on INCOMPLETE_MESSAGE the whole
+                    // input is still needed and must NOT be discarded.
+                    std::string nextRaw;
+                    if (iib[1].BufferType == SECBUFFER_EXTRA && iib[1].cbBuffer) {
+                        size_t extra = iib[1].cbBuffer;
+                        if (extra <= hsInput.size())
+                            nextRaw = hsInput.substr(hsInput.size() - extra);
+                        else if (iib[1].pvBuffer)
+                            nextRaw.assign((const char*)iib[1].pvBuffer, extra);
                     }
-                    dbgLine("TLS-pump", std::string("renegotiate failed ss=0x") + std::to_string((unsigned)s2));
+                    if (s2 == SEC_E_OK || s2 == SEC_I_NO_RENEGOTIATION) {
+                        hsInput.swap(nextRaw);
+                        renegDone = true;
+                        dbgLine("TLS-pump", s2 == SEC_E_OK
+                            ? "renegotiate: OK"
+                            : "renegotiate: refused by peer, resuming");
+                    } else if (s2 == SEC_I_CONTINUE_NEEDED ||
+                               s2 == SEC_E_INCOMPLETE_MESSAGE) {
+                        if (s2 == SEC_E_INCOMPLETE_MESSAGE) nextRaw = hsInput;
+                        hsInput.swap(nextRaw);
+                        if (s2 == SEC_I_CONTINUE_NEEDED && !hsInput.empty()) continue;
+                        char b[16384];
+                        int n = readRaw(b, sizeof(b));
+                        if (n <= 0) {
+                            dbgLine("TLS-pump","renegotiate: closed");
+                            return -1;
+                        }
+                        hsInput.append(b, n);
+                    } else {
+                        dbgLine("TLS-pump", std::string("renegotiate failed ss=0x") +
+                            std::to_string((unsigned)s2));
+                        renegFailed = true;
+                        break;
+                    }
+                }
+                if (renegFailed) return -1;
+                if (!renegDone) {
+                    dbgLine("TLS-pump","renegotiate: did not converge");
                     return -1;
                 }
-                // After a successful redo, resume normal decrypts on leftovers.
-                if (!raw.empty()) continue;
-                return -1;
+                // Only bytes reported as leftover by the final ISC call survive.
+                // DecryptMessage's own RENG EXTRA has different semantics and
+                // must not be appended again as an ordinary ciphertext suffix.
+                raw = hsInput;
+                // If DecryptMessage had already decrypted application data
+                // before reporting RENG, return it before waiting for another
+                // record. Otherwise continue pumping the post-handshake bytes.
+                if (!plain.empty()) return 1;
+                continue;
             }
         }
         return -1;
@@ -562,10 +643,21 @@ struct TlsChannel {
 
     // Return >0 bytes, 0 for a clean end-of-stream, -1 for an error/timeout.
     // The caller must be able to tell EOF from a broken transfer (P1#10).
-    int recvPlain(char* out, int want) {
+    // P0#2: `returnPartial` is for the FTP control channel. Servers send a
+    // short reply ("200 OK") and then BLOCK waiting for the next command.
+    // Waiting for `want` (4096) bytes made pump() issue another read that hit
+    // the 60s timeout, and the already-decrypted reply was thrown away.
+    // Data-channel callers keep the default (wait for the requested amount,
+    // still returning short reads at EOF/error).
+    int recvPlain(char* out, int want, bool returnPartial = false) {
         while ((int)plain.size() < want) {
+            if (returnPartial && !plain.empty()) break;
             int r = pump();
-            if (r < 0) return -1;
+            if (r < 0) {
+                // Do not lose bytes decrypted before the timeout/reset.
+                if (plain.empty()) return -1;
+                break;
+            }
             if (r == 0) break;
         }
         int n = (int)plain.size();

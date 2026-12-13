@@ -5,6 +5,7 @@
 static int  g_sortCol[2] = {-1, -1};     // per pane: column, -1 = default order
 static bool g_sortAsc[2] = {true, true};
 static bool g_clipCut = false;
+static DWORD g_clipSequence = 0;              // clipboard sequence at last internal copy/cut
 static std::vector<std::string> g_clipPaths;   // local absolute paths (CF_HDROP)
 static std::wstring g_remHistArr[8];
 static int g_remHistN = 0;
@@ -34,7 +35,8 @@ static void clipSetPaths(const std::vector<std::string>& paths) {
     GlobalUnlock(hg);
     if (!OpenClipboard(g_mainHwnd)) { GlobalFree(hg); return; }
     EmptyClipboard();
-    SetClipboardData(CF_HDROP, hg);   // ownership passes to the clipboard
+    if(!SetClipboardData(CF_HDROP, hg)) GlobalFree(hg); // ownership only on success
+    else g_clipSequence=GetClipboardSequenceNumber();
     CloseClipboard();
 }
 
@@ -47,8 +49,12 @@ static bool clipGetPaths(std::vector<std::string>& out) {
         HDROP drop = (HDROP)h;
         UINT n = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
         for (UINT i = 0; i < n; ++i) {
-            wchar_t p[MAX_PATH * 2];
-            if (DragQueryFileW(drop, i, p, MAX_PATH * 2)) out.push_back(wideToUtf8(p));
+            UINT len=DragQueryFileW(drop,i,nullptr,0);
+            if(!len) continue;
+            std::wstring p(len+1,L'\0');
+            if(DragQueryFileW(drop,i,&p[0],len+1)){
+                p.resize(len); out.push_back(wideToUtf8(p));
+            }
         }
     }
     CloseClipboard();
@@ -82,9 +88,11 @@ static void doCopy(HWND hwnd, bool cut) {
             HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, (w.size() + 1) * sizeof(wchar_t));
             if (hg) {
                 void* d = GlobalLock(hg);
-                memcpy(d, w.c_str(), (w.size() + 1) * sizeof(wchar_t));
-                GlobalUnlock(hg);
-                SetClipboardData(CF_UNICODETEXT, hg);
+                if(d){
+                    memcpy(d, w.c_str(), (w.size() + 1) * sizeof(wchar_t));
+                    GlobalUnlock(hg);
+                    if(!SetClipboardData(CF_UNICODETEXT, hg)) GlobalFree(hg);
+                } else GlobalFree(hg);
             }
             CloseClipboard();
             logLine("Copied remote path to clipboard: " + n);
@@ -95,6 +103,12 @@ static void doCopy(HWND hwnd, bool cut) {
 }
 
 static void doPaste(HWND hwnd) {
+    // Cut semantics apply only to the exact clipboard contents we last put
+    // there. Any external copy changes the clipboard sequence and degrades to
+    // ordinary copy instead of moving unrelated Explorer files.
+    if(g_clipSequence==0 || g_clipSequence!=GetClipboardSequenceNumber()){
+        g_clipCut=false; g_clipPaths.clear(); g_clipSequence=0;
+    }
     std::vector<std::string> src;
     if (!clipGetPaths(src)) {
         // Plain-text paste: drop a remote path into the local pane as text? Not a
@@ -163,8 +177,10 @@ static int cmpOwnerNumeric(const FileInfo& a, const FileInfo& b) {
 static void sortPane(HWND lv, std::vector<FileInfo>& items, int col, bool asc) {
     std::sort(items.begin(), items.end(), [&](const FileInfo& a, const FileInfo& b) {
         if (a.isDir != b.isDir) return a.isDir;          // folders always on top
-        if (a.name == "..") return true;                 // parent entry pinned first
-        if (b.name == "..") return false;
+        // M-: comp(a,a) used to return true when both were "..", violating
+        // strict weak ordering and making std::sort undefined behaviour.
+        if (a.name == ".." && b.name != "..") return true;   // parent pinned first
+        if (b.name == ".." && a.name != "..") return false;
         int r = 0;
         switch (col) {
             case 1: r = (a.size < b.size) ? -1 : (a.size > b.size) ? 1 : 0; break;
@@ -371,6 +387,7 @@ static void refreshQueuePane(){
         LvSetUtf8(g_queue,r,QCOL_LOCAL,t.local);
         LvSetUtf8(g_queue,r,QCOL_DIR,t.dir==XD_UP?"<--":"-->");
         LvSetUtf8(g_queue,r,QCOL_REMOTE,t.remote);
+        LvSetUtf8(g_queue,r,QCOL_REASON,t.reason);
         t.queueRow=r;
     }
     ReleaseMutex(g_qMutex);
@@ -383,23 +400,75 @@ static void sessionPropsFocus(){
 
 // I-14/T-13: re-queue failed transfers from the queue pane.
 static void retryFailedTasks(HWND hwnd){
-    std::vector<int> retry;
+    struct RetryItem { int id,port,generation; bool isDir; XferDir dir;
+                       std::string local,remote,name; unsigned long long tabId; };
+    std::vector<RetryItem> retry;
+    std::vector<int> removed;
+    int skippedBusy=0, skippedClosed=0;
     WaitForSingleObject(g_qMutex,INFINITE);
-    for(int id : g_order){
+    const std::vector<int> orderSnapshot=g_order;
+    for(int id : orderSnapshot){
         auto it=g_tasks.find(id);
-        if(it!=g_tasks.end() && it->second.state==XS_ERROR) retry.push_back(id);
-    }
-    for(int id : retry){
-        auto it=g_tasks.find(id);
-        if(it==g_tasks.end()) continue;
+        if(it==g_tasks.end() || it->second.state!=XS_ERROR || it->second.parentId) continue;
         XferTask& t=it->second;
-        t.state=XS_QUEUED; t.done=0; t.kbps=0;
-        if(t.dir==XD_UP) enqueue(WC_UPLOAD,t.local,t.remote,t.name,g_port,id);
-        else             enqueue(WC_DOWNLOAD,t.remote,t.local,t.name,g_port,id);
+        if(t.isDir && (!t.scanDone || t.pendingScans>0 || t.pendingChildren>0)){
+            ++skippedBusy; continue;
+        }
+        int ti=tabIndexById(t.tabId);
+        if(ti<0){ ++skippedClosed; continue; }
+        // A directory retry rebuilds its subtree. Remove all old descendants
+        // and their rows first; otherwise pendingChildren is incremented on
+        // top of the previous attempt's children and the directory can never
+        // settle. The top-level row keeps its id and new attempt generation.
+        if(t.isDir){
+            std::vector<int> frontier{id};
+            while(!frontier.empty()){
+                int pid=frontier.back(); frontier.pop_back();
+                for(auto& kv:g_tasks){
+                    if(kv.second.parentId==pid){
+                        removed.push_back(kv.first);
+                        frontier.push_back(kv.first);
+                    }
+                }
+            }
+            for(int rid:removed){ g_tasks.erase(rid); }
+            g_order.erase(std::remove_if(g_order.begin(),g_order.end(),[&](int rid){
+                return std::find(removed.begin(),removed.end(),rid)!=removed.end();
+            }),g_order.end());
+            t.pendingChildren=0;
+        }
+        t.state=XS_QUEUED; t.done=0; t.kbps=0; t.finishPosted=false;
+        t.reason.clear();
+        t.parentSettledGeneration=-1;
+        t.aggregateError=false; t.generation++;
+        t.scanDone=false; t.scanPosted=false;
+        t.pendingScans=(t.isDir&&t.dir==XD_DOWN)?1:0;
+        t.connGeneration=g_tabs[ti]->connGeneration;
+        int port=g_tabs[ti]->port;
+        retry.push_back({id,port,t.generation,t.isDir,t.dir,t.local,t.remote,t.name,t.tabId});
     }
     ReleaseMutex(g_qMutex);
-    if(retry.empty()) logLine("No failed transfers to retry.");
-    else { refreshQueuePane(); logLine("Retrying "+std::to_string(retry.size())+" failed transfer(s)."); }
+
+    for(auto& r:retry){
+        if(r.isDir){
+            if(r.dir==XD_DOWN) enqueue(WC_DOWNLOAD_DIR,r.remote,r.local,"",r.port,r.id,false,r.tabId,r.generation);
+            else {
+                enqueue(WC_MKDIR,r.remote,"","",r.port,0,false,r.tabId);
+                enqueueDirUpload(hwnd,r.local,r.remote,r.id);
+            }
+        } else if(r.dir==XD_UP)
+            enqueue(WC_UPLOAD,r.local,r.remote,r.name,r.port,r.id,false,r.tabId,r.generation);
+        else
+            enqueue(WC_DOWNLOAD,r.remote,r.local,r.name,r.port,r.id,false,r.tabId,r.generation);
+    }
+    if(retry.empty()){
+        if(skippedBusy) logLine("Wait for directory scans and child transfers to finish before retrying.",LOG_WARN);
+        else if(skippedClosed) logLine("Cannot retry a transfer whose session tab was closed.",LOG_ERROR);
+        else logLine("No failed transfers to retry.");
+    } else {
+        refreshQueuePane();
+        logLine("Retrying "+std::to_string(retry.size())+" failed transfer(s).");
+    }
 }
 
 // I-14: move a queued task one slot up or down in the transfer queue.

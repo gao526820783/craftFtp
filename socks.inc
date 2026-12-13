@@ -45,19 +45,28 @@ static SOCKET httpConnect(const std::string& dstHost,int dstPort,std::string& wh
     SOCKET s = socksDialProxy(why);
     if(s==INVALID_SOCKET) return INVALID_SOCKET;
     auto fail=[&](const std::string& m){ why=m; closesocket(s); return INVALID_SOCKET; };
-    std::string req = "CONNECT " + dstHost + ":" + std::to_string(dstPort) + " HTTP/1.1\r\n"
-                      "Host: " + dstHost + ":" + std::to_string(dstPort) + "\r\n";
+    std::string authority=dstHost;
+    if(authority.find(':')!=std::string::npos && authority.front()!='[') authority="["+authority+"]";
+    std::string req = "CONNECT " + authority + ":" + std::to_string(dstPort) + " HTTP/1.1\r\n"
+                      "Host: " + authority + ":" + std::to_string(dstPort) + "\r\n";
     if(!g_socksUser.empty() || !g_socksPass.empty())
         req += "Proxy-Authorization: Basic " + socksB64(g_socksUser + ":" + g_socksPass) + "\r\n";
     req += "\r\n";
     if(send(s,req.c_str(),(int)req.size(),0)==SOCKET_ERROR) return fail("http proxy send");
     // Read the status line (and a bounded chunk of headers) until CRLFCRLF.
-    std::string resp; char c; int guard=0;
-    while(resp.find("\r\n\r\n")==std::string::npos && guard<8192){
-        int n=recv(s,&c,1,0);
+    // M-: read in chunks instead of one byte at a time with an O(n) find per byte.
+    // Read exactly through CRLFCRLF one byte at a time. This handshake is tiny,
+    // and it guarantees we never consume the first FTP/SSH/TLS bytes that may
+    // already be coalesced with the proxy response.
+    std::string resp; int guard=0;
+    while(resp.size()<65536){
+        char c=0; int n=recv(s,&c,1,0);
         if(n<=0) return fail("http proxy closed during handshake");
-        resp+=c; guard++;
+        resp.push_back(c); ++guard;
+        if(resp.size()>=4 && resp.compare(resp.size()-4,4,"\r\n\r\n")==0) break;
     }
+    if(resp.size()<4 || resp.compare(resp.size()-4,4,"\r\n\r\n")!=0)
+        return fail("http proxy header too large");
     // Parse "HTTP/1.x <code> <reason>"
     if(resp.size()<12) return fail("http proxy short response");
     int code=0;
@@ -108,11 +117,34 @@ static bool socksRecvExact(SOCKET s, void* buf, size_t len){
     }
     return true;
 }
+// SOCKS5 method negotiation + optional RFC1929 auth. Shared by CONNECT and BIND.
+static bool socks5Authenticate(SOCKET s,std::string& why){
+    unsigned char buf[600];
+    buf[0]=5; buf[1]=2; buf[2]=0x00; buf[3]=0x02;
+    if(send(s,(char*)buf,4,0)==SOCKET_ERROR){ why="socks5 greeting send"; return false; }
+    unsigned char rep[2];
+    if(!socksRecvExact(s,rep,2)||rep[0]!=5){ why="socks5 bad greeting reply"; return false; }
+    if(rep[1]==0xFF){ why="socks5 no acceptable auth"; return false; }
+    if(rep[1]==0x02){
+        int ul=(int)g_socksUser.size(), pl=(int)g_socksPass.size();
+        if(ul>255||pl>255){ why="socks5 user/pass too long"; return false; }
+        buf[0]=1; buf[1]=(unsigned char)ul;
+        memcpy(&buf[2],g_socksUser.c_str(),ul);
+        buf[2+ul]=(unsigned char)pl; memcpy(&buf[3+ul],g_socksPass.c_str(),pl);
+        if(send(s,(char*)buf,3+ul+pl,0)==SOCKET_ERROR){ why="socks5 auth send"; return false; }
+        if(!socksRecvExact(s,rep,2)){ why="socks5 auth short reply"; return false; }
+        if(rep[1]!=0x00){ why="socks5 auth rejected"; return false; }
+    } else if(rep[1]!=0x00){ why="socks5 unsupported auth method"; return false; }
+    return true;
+}
+
 // Full SOCKS handshake: ask the proxy to open dstHost:dstPort.
 // Returns a connected socket, or INVALID_SOCKET with reason in why.
 static SOCKET socksConnect(const std::string& dstHost,int dstPort,std::string& why){
-    std::string dstIp=socksResolve(dstHost);
-    bool haveIp=!dstIp.empty();
+    in_addr literal4{};
+    in6_addr literal6{};
+    bool isIPv4=inet_pton(AF_INET,dstHost.c_str(),&literal4)==1;
+    bool isIPv6=inet_pton(AF_INET6,dstHost.c_str(),&literal6)==1;
     SOCKET s=socksDialProxy(why);
     if(s==INVALID_SOCKET) return INVALID_SOCKET;
     auto fail=[&](const std::string& m){ why=m; closesocket(s); return INVALID_SOCKET; };
@@ -131,13 +163,15 @@ static SOCKET socksConnect(const std::string& dstHost,int dstPort,std::string& w
         if (uid.size() > kUserIdMax) uid.resize(kUserIdMax);
         std::string host4a = dstHost;
         if (host4a.size() > kHostMax) return fail("socks4a host name too long");
+        unsigned long dstV4=inet_addr(dstHost.c_str());
+        bool haveIp=(dstV4!=INADDR_NONE);
         const size_t needCommon = 9 + uid.size() + 1 + (haveIp ? 0 : host4a.size() + 1);
         if (needCommon > sizeof(buf)) return fail("socks4 request too long");
         buf[0]=4; buf[1]=1; // CONNECT
         buf[2]=(unsigned char)((dstPort>>8)&0xFF); buf[3]=(unsigned char)(dstPort&0xFF);
         // If we could not resolve locally, use 4a (ip 0.0.0.x + trailing host)
         if(haveIp){
-            unsigned q=inet_addr(dstIp.c_str());
+            unsigned q=(unsigned)dstV4;
             memcpy(&buf[4],&q,4); buf[8]=0;
             int off=9;
             if(!uid.empty()){ memcpy(&buf[off],uid.data(),uid.size()); off+=(int)uid.size(); }
@@ -155,37 +189,25 @@ static SOCKET socksConnect(const std::string& dstHost,int dstPort,std::string& w
             if(off>(int)sizeof(buf)) return fail("socks4a request overflow");
             if(send(s,(char*)buf,off,0)==SOCKET_ERROR) return fail("socks4a send");
         }
-        memset(buf,0,8); n=recv(s,(char*)buf,8,0);
-        if(n<8) return fail("socks4 short reply");
+        memset(buf,0,8);
+        if(!socksRecvExact(s,buf,8)) return fail("socks4 short reply");
         if(buf[1]!=0x5A) return fail("socks4 refused (code "+std::to_string(buf[1])+")");
         return s;
     }
     // ---- SOCKS5 ----
-    // greeting: offer no-auth (0x00) and user/pass (0x02)
-    buf[0]=5; buf[1]=2; buf[2]=0x00; buf[3]=0x02;
-    if(send(s,(char*)buf,4,0)==SOCKET_ERROR) return fail("socks5 greeting send");
-    memset(buf,0,2); n=recv(s,(char*)buf,2,0);
-    if(n<2||buf[0]!=5) return fail("socks5 bad greeting reply");
-    if(buf[1]==0xFF) return fail("socks5 no acceptable auth");
-    if(buf[1]==0x02){ // username/password (RFC 1929)
-        int ul=(int)g_socksUser.size(), pl=(int)g_socksPass.size();
-        if(ul>255||pl>255) return fail("socks5 user/pass too long");
-        buf[0]=1; buf[1]=(unsigned char)ul;
-        memcpy(&buf[2],g_socksUser.c_str(),ul);
-        buf[2+ul]=(unsigned char)pl; memcpy(&buf[3+ul],g_socksPass.c_str(),pl);
-        if(send(s,(char*)buf,3+ul+pl,0)==SOCKET_ERROR) return fail("socks5 auth send");
-        memset(buf,0,2); n=recv(s,(char*)buf,2,0);
-        if(n<2) return fail("socks5 auth short reply");
-        if(buf[1]!=0x00) return fail("socks5 auth rejected");
-    } else if(buf[1]!=0x00) return fail("socks5 unsupported auth method");
-    // request: CONNECT. Use IPv4 if the host is a literal/dotted quad, else
-    // ATYP=3 domain name (so SOCKS5 can reach hosts that do not resolve locally).
-    if(haveIp){
+    if(!socks5Authenticate(s,why)) return fail(why);
+    // request: CONNECT. Literal IPv4/IPv6 uses ATYP=1/4; DNS names always use
+    // ATYP=3 so the proxy resolves them remotely (avoid local DNS leaks).
+    if(isIPv4){
         buf[0]=5; buf[1]=1; buf[2]=0; buf[3]=1;
-        unsigned q=inet_addr(dstIp.c_str());
-        memcpy(&buf[4],&q,4);
+        memcpy(&buf[4],&literal4,4);
         buf[8]=(unsigned char)((dstPort>>8)&0xFF); buf[9]=(unsigned char)(dstPort&0xFF);
         if(send(s,(char*)buf,10,0)==SOCKET_ERROR) return fail("socks5 request send");
+    } else if(isIPv6){
+        buf[0]=5; buf[1]=1; buf[2]=0; buf[3]=4;
+        memcpy(&buf[4],&literal6,16);
+        buf[20]=(unsigned char)((dstPort>>8)&0xFF); buf[21]=(unsigned char)(dstPort&0xFF);
+        if(send(s,(char*)buf,22,0)==SOCKET_ERROR) return fail("socks5 request send");
     } else {
         if(dstHost.size()>255) return fail("socks5 domain too long");
         buf[0]=5; buf[1]=1; buf[2]=0; buf[3]=3;
@@ -234,8 +256,8 @@ static SOCKET socksBind(std::string& bindIp, int& bindPort, std::string& why){
         buf[4]=0; buf[5]=0; buf[6]=0; buf[7]=0;  // 0.0.0.0
         buf[8]=0;                          // empty user id
         if(send(s,(char*)buf,9,0)==SOCKET_ERROR) return fail("socks4 bind send");
-        memset(buf,0,8); n=recv(s,(char*)buf,8,0);
-        if(n<8) return fail("socks4 bind short reply");
+        memset(buf,0,8);
+        if(!socksRecvExact(s,buf,8)) return fail("socks4 bind short reply");
         if(buf[1]!=0x5A) return fail("socks4 bind refused (code "+std::to_string(buf[1])+")");
         bindPort=(buf[2]<<8)|buf[3];
         char b[32]; sprintf(b,"%u.%u.%u.%u",buf[4],buf[5],buf[6],buf[7]);
@@ -244,6 +266,7 @@ static SOCKET socksBind(std::string& bindIp, int& bindPort, std::string& why){
     }
     if(g_socksVer==3){ return fail("http proxy cannot BIND"); }
     // ---- SOCKS5 BIND ----
+    if(!socks5Authenticate(s,why)) return fail(why);
     buf[0]=5; buf[1]=2; buf[2]=0; buf[3]=1; // VER, CMD=2, RSV, ATYP=1
     buf[4]=0; buf[5]=0; buf[6]=0; buf[7]=0; // 0.0.0.0
     buf[8]=0; buf[9]=0;                     // port 0
@@ -281,8 +304,8 @@ static bool socksBindAccept(SOCKET s, std::string& why){
     if(s==INVALID_SOCKET){ why="bind socket closed"; return false; }
     unsigned char buf[600]; int n;
     if(g_socksVer==1){
-        memset(buf,0,8); n=recv(s,(char*)buf,8,0);
-        if(n<8){ why="socks4 bind accept short reply"; return false; }
+        memset(buf,0,8);
+        if(!socksRecvExact(s,buf,8)){ why="socks4 bind accept short reply"; return false; }
         if(buf[1]!=0x5A){ why="socks4 bind accept failed (code "+std::to_string(buf[1])+")"; return false; }
         return true;
     }

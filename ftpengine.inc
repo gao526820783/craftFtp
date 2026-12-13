@@ -161,11 +161,28 @@ struct DataChan {
                     return false;
                 }
             } else {
+                // M-: a bare accept() could block forever when the server never
+                // connects. Bound the wait and let cancellation shut the listener
+                // down from another thread.
+                cancelRegister(listener);
+                fd_set rd; FD_ZERO(&rd); FD_SET(listener, &rd);
+                timeval tv{}; tv.tv_sec = 30; tv.tv_usec = 0;
+                int nr = select(0, &rd, nullptr, nullptr, &tv);
+                if (nr <= 0) {
+                    cancelUnregister(listener);
+                    closesocket(listener); listener = INVALID_SOCKET;
+                    postLog(hwnd, "Data accept timed out / cancelled");
+                    return false;
+                }
                 s = accept(listener, nullptr, nullptr);
+                cancelUnregister(listener);
                 closesocket(listener); listener = INVALID_SOCKET;
                 if (s == INVALID_SOCKET) { postLog(hwnd, "Data accept failed"); return false; }
             }
         }
+        // M-: every data socket (PASV, active accept, proxy) gets the same
+        // bounded recv/send timeouts.
+        applySocketTimeouts(s);
         if (useTls) {
             tls = new TlsChannel();
             tls->s = s; tls->host = host;
@@ -284,6 +301,7 @@ struct Ftp {
     bool useTlsProto = false;
     bool isV6 = false;   // G-01: control channel is an IPv6 socket (EPSV/EPRT)
     bool useModeZ = false;   // G-04: MODE Z negotiated (data channel is zlib)
+    int typeSent = -1;      // 0=ASCII, 1=binary; -1=needs TYPE synchronization
     // P-03: buffered control-channel reader. recvLine used to read one byte at a
     // time (and on TLS each byte went through DecryptMessage), which wastes
     // bandwidth and CPU on every control command. We now recv in 4 KiB chunks
@@ -295,7 +313,10 @@ struct Ftp {
         if(recvPos >= recvBuf.size()){ recvBuf.clear(); recvPos = 0; }
         if(recvPos == 0){
             char tmp[4096];
-            int r = tls.active() ? tls.recvPlain(tmp, sizeof(tmp)) : recv(ctrl, tmp, (int)sizeof(tmp), 0);
+            // P0#2: control replies are short and the server waits for the next
+            // command after them. Accept the first decrypted byte instead of
+            // waiting for a full 4 KiB (which blocked until the 60s timeout).
+            int r = tls.active() ? tls.recvPlain(tmp, sizeof(tmp), true) : recv(ctrl, tmp, (int)sizeof(tmp), 0);
             if(r <= 0) return false;
             recvBuf.assign(tmp, (size_t)r);
             recvPos = 0;
@@ -330,12 +351,28 @@ struct Ftp {
         }
         return code;
     }
+    // M-: like readReply() but returns the FINAL line of a multi-line reply.
+    // PASV/EPSV need the 227/229 text, not just the code; reading one line left
+    // the remaining lines in recvBuf and desynced every later reply.
+    std::string readReplyLine() {
+        std::string line = recvLine();
+        while (line.size() >= 4 && line[3] == '-') line = recvLine();
+        return line;
+    }
     bool connect_(HWND hwnd, const std::string& h, int p, const std::string& u, const std::string& pw);
     bool pasv(HWND hwnd, std::string& h, int& p);
+    bool syncType(){
+        int want=(g_xferMode==1)?0:1;
+        if(typeSent==want) return true;
+        if(!sendCmd(want==0?"TYPE A":"TYPE I") || readReply()!=200) return false;
+        typeSent=want; return true;
+    }
     bool retr(HWND hwnd, const std::string& remote, const std::string& local,
-              const std::string& name, int taskId = 0, unsigned long long knownSize = 0);
+              const std::string& name, int taskId = 0, unsigned long long knownSize = 0,
+              int existMode = 0, unsigned long long expectedMtime = 0);
     bool stor(HWND hwnd, const std::string& local, const std::string& remote,
-              const std::string& name, int taskId = 0, unsigned long long knownRemote = 0);
+              const std::string& name, int taskId = 0, unsigned long long knownRemote = 0,
+              int existMode = 0, const std::string& expectedMtimeToken = std::string());
     // T-12: FXP server-to-server transfer. `src` is the already-connected source
     // session (holds the file); `this` is the destination session. The data
     // never touches local disk: src opens PASV, this sends PORT at src's data
@@ -363,7 +400,7 @@ struct Ftp {
     // exists and how much the server holds (for resume).
     long long remoteSize(const std::string& path) {
         sendCmd("SIZE " + path);
-        std::string line = recvLine();
+        std::string line = readReplyLine();
         if (line.size() < 4 || line.compare(0, 3, "213") != 0) {
             // Drain the rest of a multiline reply so the control channel stays in
             // sync even if the server pads the response.
@@ -371,6 +408,20 @@ struct Ftp {
             return -1;
         }
         return strtoll(line.c_str() + 4, nullptr, 10);
+    }
+    // MDTM token used only to detect that a partial remote file changed between
+    // attempts. Empty means the server did not provide a usable timestamp.
+    std::string remoteMtime(const std::string& path) {
+        sendCmd("MDTM " + path);
+        std::string line = readReplyLine();
+        if (line.size() >= 4 && line.compare(0, 3, "213") == 0) {
+            std::string v=line.substr(4);
+            while(!v.empty() && (v.front()==' '||v.front()=='\t')) v.erase(v.begin());
+            size_t e=v.find_first_of(" \r\n");
+            if(e!=std::string::npos) v.resize(e);
+            return v;
+        }
+        return std::string();
     }
     bool quit() { if (ctrl != INVALID_SOCKET) { sendCmd("QUIT"); readReply(); abort(); } return true; }
 };
@@ -476,6 +527,15 @@ bool Ftp::connect_(HWND hwnd, const std::string& h, int p, const std::string& u,
             (tls.active() ? " [TLS up, reply unreadable]" : " [plain]"));
         abort(); return false;
     }
+    if (g_proto == "FTPS") {
+        // M-: implicit TLS needs the RFC 4217 data-channel negotiation too.
+        // Without PBSZ 0 / PROT P every data connection tried to negotiate TLS
+        // on a plaintext socket and failed.
+        sendCmd("PBSZ 0"); r = readReply();
+        if (r != 200) { postLog(hwnd, "Implicit TLS PBSZ refused (" + std::to_string(r) + ")"); abort(); return false; }
+        sendCmd("PROT P"); r = readReply();
+        if (r != 200) { postLog(hwnd, "Implicit TLS PROT refused (" + std::to_string(r) + ")"); abort(); return false; }
+    }
     if (g_proto == "FTPES") {
         sendCmd("AUTH TLS"); r = readReply();
         if (r != 234 && r != 334) { postLog(hwnd, "Server refused AUTH TLS (" + std::to_string(r) + ")"); abort(); return false; }
@@ -495,7 +555,9 @@ bool Ftp::connect_(HWND hwnd, const std::string& h, int p, const std::string& u,
     if (r == 331) { sendCmd("PASS " + pass); r = readReply(); }
     dbgLine("FTP-LOGIN", "after PASS, reply=" + std::to_string(r) + " pass_len=" + std::to_string(pass.size()));
     if (r != 230) { postLog(hwnd, "Login failed, code " + std::to_string(r)); abort(); return false; }
+    typeSent=-1;
     sendCmd(g_xferMode == 1 ? "TYPE A" : "TYPE I"); readReply();
+    typeSent=(g_xferMode==1)?0:1;
     // G-04: negotiate MODE Z for binary transfers. The server replies 200 when
     // it supports deflate compression on the data channel.
     useModeZ = false;
@@ -513,26 +575,28 @@ bool Ftp::pasv(HWND hwnd, std::string& h, int& p) {
     // G-01: EPSV first (RFC 2428). IPv6 control channels cannot use PORT/PASV,
     // and EPSV also sidesteps NAT/route-mismatch problems on IPv4.
     if (sendCmd("EPSV")) {
-        std::string line = recvLine();
+        std::string line = readReplyLine();
         if (line.size() >= 3 && line.compare(0, 3, "229") == 0) {
             // 229 Entering Extended Passive Mode (|||port|)
             size_t a = line.find('('), b = line.find(')');
             std::string inner = (a != std::string::npos && b != std::string::npos && b > a)
                                 ? line.substr(a + 1, b - a - 1) : line;
-            auto d1 = inner.find('|'), d2 = inner.rfind('|');
-            if (d1 != std::string::npos && d2 != std::string::npos && d2 > d1) {
-                std::string ps = inner.substr(d1 + 1, d2 - d1 - 1);
-                if (!ps.empty() && ps.find_first_not_of("0123456789") == std::string::npos) {
-                    long pv = atol(ps.c_str());
-                    if (pv > 0 && pv <= 65535) {
-                        // G-01: EPSV always connects back to the control peer.
-                        // Strip IPv6 brackets so openConnectedSocket/getaddrinfo
-                        // can parse the literal.
-                        h = host;
-                        if (h.size() >= 2 && h.front() == '[' && h.back() == ']')
-                            h = h.substr(1, h.size() - 2);
-                        p = (int)pv;
-                        return true;
+            // RFC 2428: the first character in the parentheses is the
+            // delimiter; fields are protocol|address|port. Example:
+            // (|||6446|) or (|1|192.0.2.1|6446|).
+            if(inner.size()>=5){
+                char delim=inner[0];
+                size_t f1=inner.find(delim,1), f2=(f1==std::string::npos?std::string::npos:inner.find(delim,f1+1));
+                size_t f3=(f2==std::string::npos?std::string::npos:inner.find(delim,f2+1));
+                if(f2!=std::string::npos && f3!=std::string::npos){
+                    std::string ps=inner.substr(f2+1,f3-f2-1);
+                    if(!ps.empty() && ps.find_first_not_of("0123456789")==std::string::npos){
+                        long pv=atol(ps.c_str());
+                        if(pv>0 && pv<=65535){
+                            h=host;
+                            if(h.size()>=2 && h.front()=='[' && h.back()==']') h=h.substr(1,h.size()-2);
+                            p=(int)pv; return true;
+                        }
                     }
                 }
             }
@@ -542,7 +606,7 @@ bool Ftp::pasv(HWND hwnd, std::string& h, int& p) {
     }
     if (!sendCmd("PASV")) return false;
     // P2#40: a multi-line reply would desync the parser; read a full reply.
-    std::string line = recvLine();
+    std::string line = readReplyLine();
     if (line.size() < 3 || line.compare(0, 3, "227") != 0) {
         // Some servers answer 227 without parentheses; fall back to any digit run.
         if (line.find('(') == std::string::npos) return false;
@@ -576,9 +640,13 @@ struct DataOpen {
     DataChan dc;
     bool ok = false;
 
-    // Handle one data connection. RFC 4217: with PROT P the data-channel TLS
-    // handshake starts as soon as the data connection exists — before the
-    // transfer command — otherwise server and client both wait for each other.
+    // Handle one data connection. The transfer command goes out BEFORE the
+    // data-channel TLS handshake: servers commonly accept() the passive data
+    // socket only once the command arrives, so handshaking first deadlocks
+    // (client waits for ServerHello, server waits for the command). Reading the
+    // 150 reply before the handshake deadlocks the other kind of server — the
+    // ones that finish the handshake and only then answer — so the handshake
+    // sits between the command and the reply.
     bool begin(Ftp& f, HWND hwnd, const std::string& cmd, bool active) {
         dc.activeMode = active;
         dc.useTls = f.useTlsProto;
@@ -587,7 +655,6 @@ struct DataOpen {
             std::string h; int p = 0;
             if (!f.pasv(hwnd, h, p)) { postLog(hwnd, "PASV failed"); return false; }
             if (!dc.prepare(hwnd, f.ctrl, h, p)) return false;
-            if (!dc.finalize(hwnd)) return false;   // TLS now, then command
         } else {
             if (!dc.prepare(hwnd, f.ctrl, f.host, 0)) return false;
             // Active mode: send PORT first and expect a 200, then the server
@@ -603,22 +670,24 @@ struct DataOpen {
             }
         }
         if (!f.sendCmd(cmd)) { dc.close(); return false; }
+        if (!dc.finalize(hwnd)) { dc.close(); return false; }
         int r = f.readReply();
         if (r != 150 && r != 125) {
             dc.close();
             postLog(hwnd, "Transfer refused (" + std::to_string(r) + ")");
             return false;
         }
-        if (active && !dc.finalize(hwnd)) { dc.close(); return false; }
         ok = true;
         return true;
     }
 };
 
 bool Ftp::retr(HWND hwnd, const std::string& remote, const std::string& local,
-               const std::string& name, int taskId, unsigned long long knownSize) {
+               const std::string& name, int taskId, unsigned long long knownSize,
+               int existMode, unsigned long long expectedMtime) {
+    if(!syncType()){ postLog(hwnd,"Failed to synchronize FTP transfer type"); return false; }
     unsigned long long again = 0;
-    if (g_resume && !useModeZ) {   // G-04: MODE Z streams cannot resume mid-file
+    if(existMode==XFER_EXIST_RESUME || (existMode==XFER_EXIST_DEFAULT && g_resume && !useModeZ)) {
         WIN32_FILE_ATTRIBUTE_DATA fa{};
         if (GetFileAttributesExW(utf8ToWide(local).c_str(), GetFileExInfoStandard, &fa)) {
             unsigned long long sz = ((unsigned long long)fa.nFileSizeHigh << 32) | fa.nFileSizeLow;
@@ -626,9 +695,46 @@ bool Ftp::retr(HWND hwnd, const std::string& remote, const std::string& local,
         }
     }
     unsigned long long tsize = knownSize;
-    if (!tsize)
-        for (size_t k = 0; k < g_remoteList.size(); ++k)
-            if (g_remoteList[k].name == name) { tsize = g_remoteList[k].size; break; }
+    long long rs=remoteSize(remote);
+    if(rs>=0){
+        tsize=(unsigned long long)rs;
+        if(again>0 && (unsigned long long)rs<=again) again=0;
+    } else if(again>0){
+        postLog(hwnd,"Cannot verify remote size; restarting download from scratch");
+        again=0;
+    }
+    if(again>0){
+        std::string mt=remoteMtime(remote);
+        if(mt.empty()){
+            postLog(hwnd,"Cannot verify remote modification time; restarting download from scratch");
+            again=0;
+        } else if(!expectedMtime){
+            // Size alone is not a stable identity. Without a LIST/MDTM baseline
+            // for the interrupted remote file, appending could join two
+            // different versions. Restart rather than risk corruption.
+            postLog(hwnd,"No remote modification-time baseline; restarting download from scratch");
+            again=0;
+        } else {
+            // MDTM is UTC. LIST timestamps without a timezone are parsed as
+            // local time by dateStrToFileTime(); compare after converting the
+            // UTC MDTM value back to local time at one-minute granularity.
+            SYSTEMTIME st{}; FILETIME remoteFt{},localFt{};
+            if(mt.size()>=14 && sscanf(mt.c_str(),"%4hu%2hu%2hu%2hu%2hu%2hu",
+                &st.wYear,&st.wMonth,&st.wDay,&st.wHour,&st.wMinute,&st.wSecond)==6 &&
+                SystemTimeToFileTime(&st,&remoteFt) &&
+                FileTimeToLocalFileTime(&remoteFt,&localFt)){
+                unsigned long long mv=((unsigned long long)localFt.dwHighDateTime<<32)|localFt.dwLowDateTime;
+                const unsigned long long minute=600000000ULL;
+                if(mv/minute != expectedMtime/minute){
+                    postLog(hwnd,"Remote file changed; refusing to append to a stale partial file");
+                    return false;
+                }
+            } else {
+                postLog(hwnd,"Cannot validate remote MDTM; restarting download from scratch");
+                again=0;
+            }
+        }
+    }
 
     DataOpen d;
     std::string cmd = "RETR " + remote;
@@ -640,13 +746,18 @@ bool Ftp::retr(HWND hwnd, const std::string& remote, const std::string& local,
             again = 0;
         }
     }
-    if (!d.begin(*this, hwnd, cmd, !g_pasvMode)) return false;
-    FILE* fp = fopen(local.c_str(), again ? "ab" : "wb");
-    if (!fp) { d.dc.close(); postLog(hwnd, "Cannot write " + local); return false; }
+    if (!d.begin(*this, hwnd, cmd, !g_pasvMode)) { setXferErr(S_R_REMOTEOPEN, remote); return false; }
+    // M-: ANSI fopen cannot open Chinese/non-ASCII paths; use the W API.
+    FILE* fp = _wfopen(utf8ToWide(local).c_str(), again ? L"ab" : L"wb");
+    if (!fp) { d.dc.close(); postLog(hwnd, "Cannot write " + local); setXferErr(localDirWritable(local)?S_R_LOCALCREATE:S_R_LOCALNOWRITE); return false; }
     char buf[65536];
     unsigned long long done = again, fileBytes = 0;
     DWORD t0 = GetTickCount(), lastPost = 0;
     bool ascii = (g_xferMode == 1);
+    // M-: carry a trailing CR across 64 KiB chunk boundaries. The old code
+    // treated each chunk independently and split a CRLF at the boundary into
+    // two LF bytes.
+    bool asciiCR = false;
     int n;
     bool recvFailed = false;
     bool cancelled = false;
@@ -657,14 +768,17 @@ bool Ftp::retr(HWND hwnd, const std::string& remote, const std::string& local,
         if (n == 0) break;                       // end of file
         if (n < 0) { recvFailed = true; break; } // timeout / reset
         if (ascii) {
-            std::string conv; conv.reserve(n);
+            std::string conv; conv.reserve(n + 1);
             for (int i = 0; i < n; ++i) {
-                if (buf[i] == '\r') { conv.push_back('\n'); if (i + 1 < n && buf[i + 1] == '\n') ++i; }
-                else conv.push_back(buf[i]);
+                char c = buf[i];
+                if (asciiCR) { asciiCR = false; if (c == '\n') continue; }  // paired LF
+                if (c == '\r') { conv.push_back('\n'); asciiCR = true; }
+                else conv.push_back(c);
             }
             if (fwrite(conv.data(), 1, conv.size(), fp) != conv.size()) {
             fclose(fp); d.dc.close(); readReply();
             postLog(hwnd, "Write failed for " + local);
+            setXferErr(S_R_LOCALWRITE);
             return false;
         }
         } else {
@@ -672,6 +786,7 @@ bool Ftp::retr(HWND hwnd, const std::string& remote, const std::string& local,
             if (fwrite(buf, 1, n, fp) != (size_t)n) {
                 fclose(fp); d.dc.close(); readReply();
                 postLog(hwnd, "Write failed for " + local + " (disk full or access denied?)");
+                setXferErr(S_R_LOCALWRITE);
                 return false;
             }
         }
@@ -686,27 +801,36 @@ bool Ftp::retr(HWND hwnd, const std::string& remote, const std::string& local,
         }
     }
     // P1#10: recvFailed is set only when a read actually errored.
-    fclose(fp); d.dc.close();
+    int writeErr=ferror(fp);
+    if(fclose(fp)!=0) writeErr=1;
+    d.dc.close();
     if (cancelled) {
         // P0: drop the control channel. A queued completion reply (426/451) must
         // not be left in the buffer, or the next transfer reusing this pooled
         // connection would read it as the answer to its own command.
         abort();
         postLog(hwnd, "Download of " + name + " cancelled");
+        setXferErr(S_R_CANCELLED);
         return false;
     }
     // P1#12: the final reply is 226 on success; 426/451/550/552 all mean failure.
     int fin = readReply();
-    if (recvFailed || (fin != 226 && fin != 250)) {
+    if (recvFailed || writeErr || (fin != 226 && fin != 250)) {
         char eb[96];
-        sprintf(eb, " [recv=%d final=%d]", recvFailed, fin);
+        sprintf(eb, " [recv=%d write=%d final=%d]", recvFailed, writeErr, fin);
         postLog(hwnd, "Download of " + name + " did not complete" + eb);
+        setXferErr(recvFailed?S_R_REMOTEREAD:(writeErr?S_R_LOCALWRITE:S_R_FAILED), eb);
+        return false;
+    }
+    if(!ascii && tsize && done!=tsize){
+        postLog(hwnd,"Download of "+name+" size mismatch: expected "+std::to_string(tsize)+", got "+std::to_string(done));
+        setXferErr(S_R_SIZEMISMATCH, std::to_string(done)+"/"+std::to_string(tsize));
         return false;
     }
     if (g_preserveTs) {
         // T-10: MDTM gives UTC; apply it to the local file.
         sendCmd("MDTM " + remote);
-        std::string line = recvLine();
+        std::string line = readReplyLine();
         if (line.size() >= 18 && line.compare(0, 3, "213") == 0) {
             SYSTEMTIME utc{};
             sscanf(line.c_str() + 4, "%4hu%2hu%2hu%2hu%2hu%2hu",
@@ -731,9 +855,12 @@ bool Ftp::retr(HWND hwnd, const std::string& remote, const std::string& local,
 }
 
 bool Ftp::stor(HWND hwnd, const std::string& local, const std::string& remote,
-               const std::string& name, int taskId, unsigned long long knownRemote) {
-    FILE* fp = fopen(local.c_str(), "rb");
-    if (!fp) { postLog(hwnd, "Cannot read " + local); return false; }
+               const std::string& name, int taskId, unsigned long long knownRemote,
+               int existMode, const std::string& expectedMtimeToken) {
+    // M-: ANSI fopen cannot open Chinese/non-ASCII paths; use the W API.
+    FILE* fp = _wfopen(utf8ToWide(local).c_str(), L"rb");
+    if (!fp) { postLog(hwnd, "Cannot read " + local); setXferErr(S_R_NOSRC); return false; }
+    if(!syncType()){ postLog(hwnd,"Failed to synchronize FTP transfer type"); setXferErr(S_R_FAILED); fclose(fp); return false; }
     // P2#27: ftell is 32-bit here, so a >2 GB file returned -1 and the progress
     // denominator became 18446744073709551615. Use the 64-bit CRT variants.
     _fseeki64(fp, 0, SEEK_END);
@@ -741,8 +868,14 @@ bool Ftp::stor(HWND hwnd, const std::string& local, const std::string& remote,
     if (fsz64 < 0) fsz64 = 0;
     unsigned long long fsz = (unsigned long long)fsz64;
     unsigned long long again = 0;
-    if (g_resume && knownRemote > 0 && knownRemote < fsz && !useModeZ)   // G-04: no resume on MODE Z
-        again = knownRemote;
+    if((existMode==XFER_EXIST_RESUME || (existMode==XFER_EXIST_DEFAULT && g_resume)) &&
+       knownRemote > 0 && knownRemote < fsz && !useModeZ){  // G-04: no resume on MODE Z
+        std::string mt=remoteMtime(remote);
+        if(!mt.empty() && !expectedMtimeToken.empty() && mt==expectedMtimeToken)
+            again=knownRemote;
+        else
+            postLog(hwnd,"Cannot verify unchanged remote upload target; restarting from scratch");
+    }
     _fseeki64(fp, (__int64)again, SEEK_SET);
 
     DataOpen d;
@@ -761,11 +894,12 @@ bool Ftp::stor(HWND hwnd, const std::string& local, const std::string& remote,
     } else {
         cmd = std::string("STOR ") + remote;
     }
-    if (!d.begin(*this, hwnd, cmd, !g_pasvMode)) { fclose(fp); return false; }
+    if (!d.begin(*this, hwnd, cmd, !g_pasvMode)) { fclose(fp); setXferErr(S_R_REMOTEOPEN, remote); return false; }
     char buf[65536];
     unsigned long long done = again, uploadBytes = 0;
     DWORD t0 = GetTickCount(), lastPost = 0;
     bool ascii = (g_xferMode == 1);
+    bool asciiCR = false;   // M-: carry CR across chunk boundary on upload too
     size_t n;
     bool cancelled = false;
     LONG csnap = cancelSnapshot();   // P0: abort if the user disconnects mid-transfer
@@ -775,14 +909,17 @@ bool Ftp::stor(HWND hwnd, const std::string& local, const std::string& remote,
         if (ascii) {
             payload.reserve(n * 2);
             for (size_t i = 0; i < n; ++i) {
-                if (buf[i] == '\n' && (i == 0 || buf[i - 1] != '\r')) payload.push_back('\r');
-                payload.push_back(buf[i]);
+                char c = buf[i];
+                if (c == '\n' && !asciiCR) payload.push_back('\r');
+                payload.push_back(c);
+                asciiCR = (c == '\r');
             }
             p = payload.data(); len = (int)payload.size();
         }
         if (d.dc.writeBytes(p, len) < 0) {
             fclose(fp); d.dc.close();
             if (cancelPending(csnap)) abort();   // cancelled: don't reuse a desynced control channel
+            setXferErr(S_R_REMOTEWRITE, remote);
             return false;
         }
         done += n; uploadBytes += n;
@@ -801,6 +938,7 @@ bool Ftp::stor(HWND hwnd, const std::string& local, const std::string& remote,
     if (ferror(fp)) {
         fclose(fp); d.dc.close(); abort();
         postLog(hwnd, "Upload of " + name + " aborted: local file read error");
+        setXferErr(S_R_NOSRC);
         return false;
     }
     fclose(fp); d.dc.close();
@@ -809,12 +947,23 @@ bool Ftp::stor(HWND hwnd, const std::string& local, const std::string& remote,
         // pooled control connection.
         abort();
         postLog(hwnd, "Upload of " + name + " cancelled");
+        setXferErr(S_R_CANCELLED);
         return false;
     }
     int fin = readReply();
     if (fin != 226 && fin != 250) {
         postLog(hwnd, "Upload of " + name + " was rejected by the server (" + std::to_string(fin) + ")");
+        setXferErr(S_R_FAILED, std::to_string(fin));
         return false;
+    }
+    if(!ascii){
+        long long finalSize=remoteSize(remote);
+        unsigned long long expected=again+uploadBytes;
+        if(finalSize>=0 && (unsigned long long)finalSize!=expected){
+            postLog(hwnd,"Upload of "+name+" size mismatch: expected "+std::to_string(expected)+", server has "+std::to_string(finalSize));
+            setXferErr(S_R_SIZEMISMATCH, std::to_string(expected)+"/"+std::to_string(finalSize));
+            return false;
+        }
     }
     double secs = (GetTickCount() - t0) / 1000.0;
     char sp[64]; if (secs > 0.01) sprintf(sp, " at %.1f KB/s", uploadBytes / 1024.0 / secs); else sp[0] = 0;

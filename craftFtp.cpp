@@ -64,7 +64,7 @@ enum {
   IDC_CONNECT=3001, IDC_DISCONNECT, IDC_UPLOAD, IDC_DOWNLOAD, IDC_NEWSESSION,
   IDC_QC_CONNECT=3101, IDC_QC_HOST, IDC_QC_USER, IDC_QC_PASS, IDC_QC_PROTO,
   IDC_QC_DEFSESS,       // S-07 快速连接栏"默认会话"下拉
-  IDC_TABBAR=3050,      // S-09 多标签栏
+  IDC_TABBAR=3050, IDC_TABBAR_R,   // 左面板 / 右面板 标签栏
   IDC_BROWSE=3201,          // 本地路径栏"浏览"按钮（选目录）
   IDC_LOCUP=3210, IDC_LOCREFRESH, IDC_REMUP, IDC_REMREFRESH, IDC_REMHIST,
   IDC_LOCDROP=3220, IDC_REMDROP,   // 路径栏下拉：本地=Explorer 快捷位置，远程=上级+同级
@@ -262,6 +262,11 @@ static const int WM_APP_DIRSIZE=WM_APP+13; // G-14: worker -> UI "remote dir siz
 static const int WM_APP_SEARCH=WM_APP+14;  // G-05: worker -> UI "recursive search results"
 static const int WM_APP_THUMB=WM_APP+15;   // P-02: background thumbnail -> UI "thumb ready"
 static const int WM_APP_EXEC_CHUNK=WM_APP+16;  // G-03: exec worker -> UI "real-time output chunk" (stdout/stderr)
+static const int WM_APP_AUTOUPLOAD=WM_APP+19;  // M-: worker -> UI "run scripted auto upload" (queueAdd is UI-thread)
+static const int WM_APP_DIRSCAN=WM_APP+20;     // directory scan finished; WPARAM=task id, LPARAM=ok
+static const int WM_APP_AUTOFAIL=WM_APP+21;    // scripted connect failed; exit with code 1
+static const int WM_APP_CONNFAIL=WM_APP+22;    // connect failed; LPARAM = heap std::string reason
+static bool g_listRefreshPending=false;  // P-: coalesce post-transfer full re-lists
 
 // G-06: log severity levels (colour-coded in the RichEdit log page).
 enum { LOG_INFO=0, LOG_WARN=1, LOG_ERROR=2 };
@@ -269,8 +274,9 @@ enum { LOG_INFO=0, LOG_WARN=1, LOG_ERROR=2 };
 // Transfer queue columns. Xftp 8 实测（1100px 窗口 1:1 原图，队列区放大）：
 // 名称/状态/进度/大小/本地路径/<-->/远程路径，共 7 列，远程路径后就是空白，
 // 没有速度/估计剩余/经过时间。旧文档写的 10 列是错的，照图改为 7 列。
+// 第 8 列「失败原因」是本项目追加的：Xftp 只在状态列显示「出错」，看不到原因。
 enum { QCOL_NAME=0, QCOL_STATUS, QCOL_PROGRESS, QCOL_SIZE,
-       QCOL_LOCAL, QCOL_DIR, QCOL_REMOTE, QCOL_COUNT };
+       QCOL_LOCAL, QCOL_DIR, QCOL_REMOTE, QCOL_REASON, QCOL_COUNT };
 // Xftp 8 列结构对齐：FileInfo 增加 perms(权限串) / owner(所有者) 字段。
 // 本地面板不填这两项（保持空），远程面板在 SFTP/FTP 列表解析时填充。
 // Xftp 远程面板 6 列：名称 / 大小 / 类型 / 修改时间 / 属性 / 所有者,权限
@@ -313,9 +319,17 @@ static std::string sanitizeFilename(const std::string& in){
 // types (and the per-tab instances) are materialised when their headers are
 // included further down.
 struct Ftp; struct Sftp; struct Webdav;  // fwd (full types from their headers)
+static HANDLE g_qMutex=nullptr; // queue/task/tab lifetime lock (defined before tab helpers)
 struct TabCtx {
+    const unsigned long long id=0;       // stable identity across reorder/close
+    unsigned long long connGeneration=0; // increment on every (re)connect attempt
     std::string name;                    // tab title (session name)
     int group=0;                         // tab group id (0 = none)
+    // Xftp-style dual pane docking: a tab is docked to the left (0) or right (1)
+    // panel and can be dragged across. A "local desktop" tab has isLocal=true and
+    // always renders its local side; remote tabs render their remote side.
+    int pane=1;                          // 0 = left panel, 1 = right panel
+    bool isLocal=false;                  // true = local desktop tab (never connects)
     // connection parameters / state
     std::string host, user, pass; int port=21; std::string proto="FTP";
     bool useSftp=false;
@@ -336,28 +350,101 @@ struct TabCtx {
     int socksVer=0, socksPort=1080;
     std::string socksAddr, socksUser, socksPass, socksExclude;
     bool authInit=false;   // B-11: true once a connect source set the auth snapshot
+    // H-06: number of worker threads currently bound to this tab. g_workerTab is
+    // thread_local, so the UI thread cannot read a worker's binding directly;
+    // this atomic count is what tabClose() must check before erasing a tab.
+    volatile LONG busyWorkers=0;
+    explicit TabCtx(unsigned long long tid):id(tid){}
 };
-static std::vector<TabCtx> g_tabs;
+static unsigned long long g_nextTabId=1;
+// H-06: elements are held by pointer so a TabCtx never moves. Workers keep a
+// TabCtx& (and tabSwitch caches &t.useSftp) across statements, so a plain
+// std::vector<TabCtx> made every push_back/insert reallocate the whole array
+// and leave those references dangling. Moving the pointers never moves the
+// object, so growing or shrinking the tab list is safe while a transfer runs.
+static std::vector<std::unique_ptr<TabCtx>> g_tabs;
 static int g_activeTab=0;
+// Xftp dual-pane: which tab each panel shows. -1 = panel empty (e.g. right pane
+// before any connection). The left pane defaults to the local desktop tab (0);
+// the right pane is empty until a connection is opened. g_activeTab tracks the
+// focused panel's tab and keeps driving the connection/transfer aliases.
+static int g_leftPaneTab=0;
+static int g_rightPaneTab=-1;
+static int g_focusPane=0;                 // 0 = left, 1 = right (focused panel)
 static volatile LONG g_tabVersion=0;    // S-09: bumped by every tabSwitch; lets the worker detect a concurrent UI tab switch
-static volatile int g_workerTab=-1;     // S-09: tab the worker is currently operating on (-1 = idle)
+// H-06: thread-local, NOT a shared global. A plain global let concurrent pool
+// threads overwrite each other's binding, so curCtx() resolved to another
+// tab's server/credentials mid-transfer.
+static thread_local unsigned long long g_workerTabId=0; // stable TabCtx::id for this thread
+static thread_local TabCtx* g_workerCtx=nullptr;        // valid while busyWorkers is held
+// Legacy index adapter: only valid while the worker holds a busy reference.
+static thread_local int g_workerTab=-1;
 static thread_local bool g_inWorkerThread=false;  // S-09: set by the worker entry; makes macros resolve to g_workerTab
 static std::string g_defaultLocalDir=[](){ wchar_t wp[MAX_PATH]; if(SUCCEEDED(SHGetFolderPathW(nullptr,CSIDL_DESKTOPDIRECTORY,nullptr,0,wp))) return wideToUtf8(wp); return std::string("C:\\"); }();
 // S-09: thread-aware active context. The UI thread always reads g_activeTab (its
 // own display state); the worker thread reads g_workerTab (the tab it is running
 // an op for). This keeps the worker's per-op binding from corrupting what the UI
 // thread sees through the g_* macros.
-static TabCtx& curCtx(){
-    static TabCtx fallback;
-    if(g_tabs.empty()) return fallback;
-    int t=g_inWorkerThread ? (g_workerTab>=0?g_workerTab:g_activeTab) : g_activeTab;
-    if(t<0||t>=(int)g_tabs.size()) t=g_activeTab;
-    if(t<0||t>=(int)g_tabs.size()) t=0;
-    return g_tabs[t];
+static int tabIndexById(unsigned long long id){
+    if(!id) return -1;
+    for(size_t i=0;i<g_tabs.size();++i) if(g_tabs[i]->id==id) return (int)i;
+    return -1;
 }
-static Ftp* curFtp(){ return curCtx().ftp.get(); }
-static Sftp* curSftp(){ return curCtx().sftp.get(); }
-static Webdav* curWebdav(){ return curCtx().webdav.get(); }   // G-13
+static TabCtx& curCtx(){
+    static TabCtx fallback(0);
+    if(g_tabs.empty()) return fallback;
+    int t=-1;
+    if(g_inWorkerThread && g_workerCtx) return *g_workerCtx;
+    else if(!g_inWorkerThread) t=g_activeTab;
+    if(t<0) t=g_activeTab;
+    if(t<0||t>=(int)g_tabs.size()) t=0;
+    return *g_tabs[t];
+}
+// H-06/H-10: atomic per-tab worker count. The UI thread uses this to decide
+// whether a tab can be closed. IDs, not mutable indices, identify the holder.
+static bool tabBusyEnter(unsigned long long id){
+    // g_qMutex is recursive; the control worker may already hold it. The UI
+    // tabClose() path uses the same lock when checking busyWorkers and erasing
+    // the TabCtx, so lookup+increment must be atomic as well.
+    WaitForSingleObject(g_qMutex,INFINITE);
+    int idx=tabIndexById(id);
+    if(idx<0){ ReleaseMutex(g_qMutex); return false; }
+    InterlockedIncrement(&g_tabs[idx]->busyWorkers);
+    g_workerTabId=id; g_workerTab=idx; g_workerCtx=g_tabs[idx].get();
+    ReleaseMutex(g_qMutex);
+    return true;
+}
+static void tabBusyLeave(unsigned long long id){
+    TabCtx* old=g_workerCtx;
+    if(old && old->id==id && old->busyWorkers>0)
+        InterlockedDecrement(&old->busyWorkers);
+    g_workerTabId=0; g_workerTab=-1; g_workerCtx=nullptr;
+}
+// Secondary reference for FXP source tab; does not change the thread's primary ctx.
+struct TabBusyRef {
+    TabCtx* ctx=nullptr;
+    bool acquire(unsigned long long id){
+        release();
+        if(!id) return false;
+        WaitForSingleObject(g_qMutex,INFINITE);
+        int idx=tabIndexById(id);
+        if(idx>=0){ ctx=g_tabs[idx].get(); InterlockedIncrement(&ctx->busyWorkers); }
+        ReleaseMutex(g_qMutex);
+        return ctx!=nullptr;
+    }
+    void release(){
+        if(ctx){ if(ctx->busyWorkers>0) InterlockedDecrement(&ctx->busyWorkers); ctx=nullptr; }
+    }
+    ~TabBusyRef(){ release(); }
+};
+static unsigned long long currentTabId(){
+    if(g_inWorkerThread && g_workerTabId) return g_workerTabId;
+    if(g_activeTab>=0 && g_activeTab<(int)g_tabs.size()) return g_tabs[g_activeTab]->id;
+    return 0;
+}
+static Ftp* curFtp(){ if(g_inWorkerThread && g_workerCtx && g_workerCtx->ftp) return g_workerCtx->ftp.get(); return curCtx().ftp.get(); }
+static Sftp* curSftp(){ if(g_inWorkerThread && g_workerCtx && g_workerCtx->sftp) return g_workerCtx->sftp.get(); return curCtx().sftp.get(); }
+static Webdav* curWebdav(){ if(g_inWorkerThread && g_workerCtx && g_workerCtx->webdav) return g_workerCtx->webdav.get(); return curCtx().webdav.get(); }   // G-13
 #define g_webdav (*curWebdav())
 // Active-tab aliases (values are references, so `g_host = x` and `g_host.foo`
 // both work without touching the ~100 existing call sites).
@@ -385,6 +472,23 @@ static int g_xferMode=0;               // 0=Binary 1=ASCII
 static int g_modeZ=0;                  // G-04: 1=negotiate MODE Z (zlib) for data
 static int g_overwritePolicy=0;        // 0=Ask 1=Overwrite 2=Skip 3=Rename
 static int g_maxConcurrent=1;          // concurrent transfers
+// ============ TEMP TEST HOOK: dir-download retry regression ============
+// Remove this block together with the WM_TIMER / runDownload / i12 hooks.
+// Enable with: CRAFTFTP_TEST_DIRRETRY=1 CRAFTFTP_TEST_RDIR=<remote dir>
+//              CRAFTFTP_TEST_LDIR=<local dir>
+// After connecting it starts a recursive download, fails the first child on
+// purpose, then calls the real retryFailedTasks() once every row is terminal,
+// and closes the app with exit code 0 (directory finished) or 2 (stuck/failed).
+static bool  g_testDirRetry=false;
+static int   g_testDirRetryRound=0;
+static int   g_testDirRetryTaskId=0;
+static int   g_testDirRetryTicks=0;
+static volatile LONG g_testDirRetryInject=0;
+static const WPARAM kTestDirRetryTimer=9;
+static void testDirRetryStart(HWND h,int port);
+static void testDirRetryTick(HWND h);
+static void retryFailedTasks(HWND hwnd);   // defined in interact.inc
+// =======================================================================
 static int g_pasvMode=1;               // 1=PASV 0=PORT (active)
 // --- Options / Preferences / Transfer / SOCKS / SFTP settings (Xftp-style) ---
 static int g_showHidden=0, g_preserveTs=0, g_confirmDel=1, g_restoreSess=0;
@@ -429,6 +533,7 @@ struct ThemePal {
     COLORREF statusBandOff; // 状态栏连接色带（未连接 #8B8B8B）
     COLORREF qHeader;     // 队列列头底色（Xftp #E5E8EF）
     COLORREF qHeaderLine; // 队列列头底边框（Xftp #D3DCE6）
+    COLORREF qHeaderSep;  // 队列列头列间竖线（Xftp 有清晰分隔线，可据此拖拽调列宽）
 };
 static const ThemePal kThemeLight = {
     RGB(240,240,240), RGB(252,252,252), RGB(255,255,255), RGB(246,248,252),
@@ -436,14 +541,14 @@ static const ThemePal kThemeLight = {
     RGB(70,167,237), RGB(255,255,255), RGB(240,240,240), RGB(122,122,122),
     RGB(70,167,237), RGB(160,166,170), RGB(240,240,240), RGB(240,240,240),
     RGB(235,244,254), RGB(240,240,240), RGB(3,115,118), RGB(139,139,139),
-    RGB(229,232,239), RGB(211,220,230) };
+    RGB(229,232,239), RGB(211,220,230), RGB(184,190,200) };
 static const ThemePal kThemeDark = {
     RGB(38,38,38), RGB(30,30,30), RGB(28,28,28), RGB(34,34,34),
     RGB(55,85,120), RGB(220,220,220), RGB(150,150,150),
     RGB(33,118,214), RGB(255,255,255), RGB(38,38,38), RGB(200,200,200),
     RGB(33,118,214), RGB(70,70,70), RGB(38,38,38), RGB(44,44,44),
     RGB(48,56,66), RGB(38,38,38), RGB(3,115,118), RGB(90,90,90),
-    RGB(52,58,66), RGB(70,78,88) };
+    RGB(52,58,66), RGB(70,78,88), RGB(96,104,114) };
 static const ThemePal& ThemeCol(){ return g_theme==1?kThemeDark:kThemeLight; }
 // L-09: 主题化系统控件（Edit/Static/ComboBox/TreeView/ListBox）的背景刷。
 // 系统要求 WM_CTLCOLOR* 返回的刷子在控件重绘期间持续有效，因此缓存到全局，
@@ -591,10 +696,10 @@ enum { CLW_LOC=0, CLW_REM, CLW_QUEUE, CLW_SESS, CLW_LIST_COUNT };
 static const int g_colWDef[CLW_LIST_COUNT][12] = {
     {200,90,62,188,0,0,0,0,0,0,0,0},              // 本地面板 4 列
     {120,70,50,125,90,130,0,0,0,0,0,0},           // 远程面板 6 列（Xftp 对齐）
-    {180,75,90,75,150,56,150,0,0,0,0,0},           // 队列 7 列（Xftp 8 原图：到远程路径止）
+    {180,75,90,75,150,56,150,200,0,0,0,0},         // 队列 8 列（Xftp 原图 7 列 + 失败原因）
     {60,130,0,0,0,0,0,0,0,0,0,0}
 };
-static const int g_colWCount[CLW_LIST_COUNT] = {4,6,7,2};   // 队列按 Xftp 原图 7 列
+static const int g_colWCount[CLW_LIST_COUNT] = {4,6,8,2};   // 队列 = Xftp 原图 7 列 + 失败原因
 static int g_colW[CLW_LIST_COUNT][12];   // 0 => default
 static HWND g_colWList[CLW_LIST_COUNT]; // pane HWNDs, set by layout_ui.inc
 
@@ -618,7 +723,10 @@ static int g_dropTargetW = 0;
 // ---- Xftp 地址栏底色带 ----
 // 地址栏有一条贯穿的浅灰带，让地址栏与上方标签行、下方白色表头区分开。
 // 矩形由 layout_ui.inc 计算写入，主窗口 WM_ERASEBKGND 据此填 addrBand 底色。
-static RECT g_addrBandRect = {0,0,0,0};   // 地址栏底色带（本地+远程整体一条）
+static RECT g_addrBandRect = {0,0,0,0};   // 当前实际绘制的地址栏底色带
+static RECT g_addrBandFullRect = {0,0,0,0}; // 左右面板都存在时的完整地址带
+static int  g_locPaneRightX = 0;          // 本地面板右缘（右面板为空时地址带到此为止）
+static RECT g_blankPaneRect = {0,0,0,0};  // 右面板无 tab 时的空白区（Xftp：纯白）
 static RECT g_qcBandRect = {0,0,0,0};     // 快速连接栏底色带（Xftp：整条 #FFFFFF）
 // G-08: persisted column display order. g_colOrder[list][slot] = column index
 // shown at that display slot (slot 0 is leftmost). Default is identity
@@ -783,24 +891,28 @@ static void parseListLine(const std::string& line,FileInfo& fi){
             if(spaces>=5) fi.size=strtoull(line.c_str()+sp5,nullptr,10);
             fi.name = nameStart? line.substr(nameStart) : line;
         }
-        // fall through to tail sanitization
-    }
-    // DOS style: 11-29-2026  20:11  <DIR>  name
-    if(line.find("<DIR>")!=std::string::npos) fi.isDir=true;
-    std::vector<std::string> tok; std::string cur;
-    for(char c : line){ if(c==' '){ if(!cur.empty()){ tok.push_back(cur); cur.clear(); } } else cur.push_back(c); }
-    if(!cur.empty()) tok.push_back(cur);
-    if(!tok.empty()){
-        fi.date=tok[0];
-        fi.mtime=dateStrToFileTime(fi.date);
-        if(!fi.isDir && tok.size()>=3) fi.size=strtoull(tok[2].c_str(),nullptr,10);
-        fi.name = (fi.isDir&&tok.size()>=3) ? tok[2] : (tok.size()>=3?tok[2]:tok.back());
-        if(fi.isDir&&tok.size()>=3&&!tok[2].empty()&&tok[2][0]!='<'){ fi.name=tok[2]; }
-        // Name may contain spaces: everything after the 3rd token.
-        size_t sp=0, cnt=0; size_t start=0;
-        for(size_t i=0;i<line.size();++i) if(line[i]==' '&&i>0&&line[i-1]!=' '){ if(++cnt==2){ start=i+1; break; } }
-        for(size_t i=start;i<line.size();++i){ if(line[i]==' '&&i>start&&line[i-1]!=' '){ if(++sp>=1){ start=i+1; break; } } }
-        if(start<line.size()&&start>0){ while(start<line.size()&&line[start]==' ') ++start; fi.name=line.substr(start); }
+    } else {
+        // DOS style: 11-29-2026  20:11  <DIR>  name
+        // P0#1: this block used to fall through unconditionally after the UNIX
+        // branch, so every UNIX LIST line was reparsed as DOS and the correct
+        // name/size/date were overwritten (size=0, name started at the group
+        // column). UNIX and DOS are mutually exclusive layouts.
+        if(line.find("<DIR>")!=std::string::npos) fi.isDir=true;
+        std::vector<std::string> tok; std::string cur;
+        for(char c : line){ if(c==' '){ if(!cur.empty()){ tok.push_back(cur); cur.clear(); } } else cur.push_back(c); }
+        if(!cur.empty()) tok.push_back(cur);
+        if(!tok.empty()){
+            fi.date=tok[0];
+            fi.mtime=dateStrToFileTime(fi.date);
+            if(!fi.isDir && tok.size()>=3) fi.size=strtoull(tok[2].c_str(),nullptr,10);
+            fi.name = (fi.isDir&&tok.size()>=3) ? tok[2] : (tok.size()>=3?tok[2]:tok.back());
+            if(fi.isDir&&tok.size()>=3&&!tok[2].empty()&&tok[2][0]!='<'){ fi.name=tok[2]; }
+            // Name may contain spaces: everything after the 3rd token.
+            size_t sp=0, cnt=0; size_t start=0;
+            for(size_t i=0;i<line.size();++i) if(line[i]==' '&&i>0&&line[i-1]!=' '){ if(++cnt==2){ start=i+1; break; } }
+            for(size_t i=start;i<line.size();++i){ if(line[i]==' '&&i>start&&line[i-1]!=' '){ if(++sp>=1){ start=i+1; break; } } }
+            if(start<line.size()&&start>0){ while(start<line.size()&&line[start]==' ') ++start; fi.name=line.substr(start); }
+        }
     }
     // ---- P0#5: sanitize the filename before leaving the parser.
     // Every FTP LIST / MLSD / UNIX / DOS style parser above just extracted the
@@ -850,16 +962,45 @@ static void listLocal(const std::string& dir,std::vector<FileInfo>& out){
 
 enum XferDir { XD_UP=0, XD_DOWN=1 };
 enum XferState { XS_QUEUED=0, XS_ACTIVE=1, XS_DONE=2, XS_ERROR=3 };
+struct QStateMsg { int id; XferState st; bool synthetic=false; int generation=0; };
+struct DirScanMsg { int id=0; int generation=0; bool ok=false; };
+struct DownloadAddMsg {
+    std::string remote,local,name;
+    unsigned long long size=0, mtime=0;
+    int parentId=0, generation=0, port=0;
+    unsigned long long tabId=0;
+};
 // Post per-transfer progress to the UI. Called from the worker thread.
 static void postProg(HWND hwnd,int taskId,unsigned long long done,unsigned long long total,double kbps){
     struct P{int id;unsigned long long done,total;double kbps;};
     P* p=new P{taskId,done,total,kbps};
     postMsg(hwnd,WM_APP_QPROG,0,(LPARAM)p);
 }
-static void postState(HWND hwnd,int taskId,XferState st){
-    struct S{int id;XferState st;};
-    S* s=new S{taskId,st};
+static void postState(HWND hwnd,int taskId,XferState st,int generation=0){
+    QStateMsg* s=new QStateMsg{taskId,st,false,generation};
     postMsg(hwnd,WM_APP_QSTATE,0,(LPARAM)s);
+}
+// ---- 传输失败原因（队列「失败原因」列）------------------------------------
+// 传输后端在失败分支里调用 setXferErr()；runUpload/runDownload 在
+// postState(XS_ERROR) 之前把它写进任务。thread_local：传输线程池并行跑多个
+// 文件，共用一个全局变量会互相覆盖。
+static thread_local std::string g_xferErr;
+static void setXferErr(int key,const std::string& detail=std::string()){
+    std::string s=L(key);
+    if(!detail.empty()) s+=" ("+detail+")";
+    g_xferErr=s;
+}
+// 目标文件的父目录是否可写：在目录里试建一个 DELETE_ON_CLOSE 的探针文件。
+// 用来区分「目录不可写/不存在」（换目录或提权才行）和「文件被占用」。
+static bool localDirWritable(const std::string& path){
+    size_t sl=path.find_last_of("\\/");
+    std::wstring dir=utf8ToWide(sl==std::string::npos?std::string(".\\"):path.substr(0,sl+1));
+    std::wstring probe=dir+L".craftftp_probe_"+std::to_wstring(GetTickCount());
+    HANDLE h=CreateFileW(probe.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,
+                         FILE_ATTRIBUTE_TEMPORARY|FILE_FLAG_DELETE_ON_CLOSE,nullptr);
+    if(h==INVALID_HANDLE_VALUE) return false;
+    CloseHandle(h);
+    return true;
 }
 
 // ---- I-14 全局限速（shared by FTP transfer loops, declared before the engine include）----
@@ -867,33 +1008,39 @@ static void postState(HWND hwnd,int taskId,XferState st){
 // burst never exceeds the cap on average. All transfer threads share the same
 // window so the aggregate throughput (not per-connection) is capped.
 static int    g_rateLimitKBs=0;             // 0 = unlimited; else KB/s cap across all transfers
-static volatile LONG g_rateWindowStart=0;   // GetTickCount() at window begin (ms)
-static volatile LONG g_rateWindowBytes=0;   // bytes transferred in the current window
+// M-: the window start/reset and the byte counter used to be separately
+// interlocked, so two transfer threads could both reset the window and the
+// 32-bit counter wrapped past 2 GiB. One mutex makes the whole window atomic.
+static std::mutex g_rateMu;
+static DWORD g_rateWindowStart=0;           // GetTickCount() at window begin (ms)
+static unsigned long long g_rateWindowBytes=0;
 // Call after each successful read/write chunk of `bytes`. Sleeps long enough to
 // keep the aggregate transfer rate at or below g_rateLimitKBs (if set).
 static void rateLimitThrottle(unsigned long long bytes){
     int limit=g_rateLimitKBs;
     if(limit<=0 || bytes==0) return;
-    LONG now=GetTickCount();
-    LONG ws=g_rateWindowStart;
-    if(ws==0 || now-ws>=1000){          // start a fresh 1s window
-        InterlockedExchange(&g_rateWindowStart,now);
-        InterlockedExchange(&g_rateWindowBytes,0);
-        ws=now;
+    DWORD now=GetTickCount();
+    DWORD overMs=0;
+    {
+        std::lock_guard<std::mutex> lk(g_rateMu);
+        if(g_rateWindowStart==0 || now-g_rateWindowStart>=1000){
+            g_rateWindowStart=now; g_rateWindowBytes=0;
+        }
+        g_rateWindowBytes+=bytes;
+        DWORD elapsed=now-g_rateWindowStart; if(elapsed<1) elapsed=1;
+        long long allowed=(long long)limit*1024*elapsed/1000;
+        if((long long)g_rateWindowBytes>allowed)
+            overMs=(DWORD)(((long long)g_rateWindowBytes-allowed)*1000/((long long)limit*1024));
     }
-    LONG total=(LONG)(InterlockedAdd(&g_rateWindowBytes,(LONG)(bytes>0x7fffffff?0x7fffffff:(LONG)bytes)) );
-    LONG elapsed=now-ws; if(elapsed<1) elapsed=1;
-    // allowed bytes this window = limit KB/s * elapsed
-    long long allowed=(long long)limit*1024*elapsed/1000;
-    if(total>allowed){
-        LONG overMs=(LONG)((total-allowed)*1000/(limit*1024));
-        if(overMs>0 && overMs<=1000) Sleep((DWORD)overMs);
-    }
+    if(overMs>0 && overMs<=1000) Sleep(overMs);
 }
 
 #include "socks.inc"
 
 #include "ftps.inc"
+// Shared transfer conflict semantics used by all protocol engines.
+enum XferExistMode { XFER_EXIST_DEFAULT=0, XFER_EXIST_OVERWRITE=1,
+                     XFER_EXIST_RESUME=2, XFER_EXIST_RENAME=3, XFER_EXIST_SKIP=4 };
 #include "ftpengine.inc"   // TLS-capable FTP engine
 
 // S-09: the active tab's connection objects are aliased through these pointers.
@@ -905,19 +1052,29 @@ static Ftp* g_ftpPtr=nullptr;
 // Mirrors the T-08 conflict-prompt pattern: the worker discovers an unknown SSH
 // host key after the handshake, posts a request to the UI thread, and blocks on
 // g_hkAnsReady until the user accepts / remembers / rejects.
-struct HostKeyReq {                          // worker -> UI
+struct HostKeyReq {                          // one independent worker request
     std::string hostPort;                    // "host:port"
     std::string fingerprint;                 // SHA256 base64 (no "SHA256:" prefix)
     std::string typeStr;                     // e.g. "ssh-ed25519"
-};
-struct HostKeyAns {                          // UI -> worker
-    int act;                                 // 1=remember 0=this time -1=reject
+    HANDLE ansEvent=nullptr;
+    int act=-1;                              // 1=remember 0=this time -1=reject
 };
 static HANDLE g_hkReqReady=nullptr;
-static HANDLE g_hkAnsReady=nullptr;
 static HANDLE g_hkMutex=nullptr;
-static HostKeyReq g_hkReq;
-static HostKeyAns g_hkAns;
+static std::deque<std::shared_ptr<HostKeyReq>> g_hkPending;
+// ---- MFA / keyboard-interactive: worker asks, UI answers (same pattern as host key) ----
+struct MfaReq {
+    std::string name;                        // server/auth name (dialog title hint)
+    std::string instruction;                 // server instruction text
+    std::vector<std::string> prompts;        // e.g. ["Verification code:"]
+    std::vector<std::string> answers;        // filled by the UI dialog
+    HANDLE ansEvent=nullptr;
+    bool ok=false;                           // false = user cancelled / timed out
+};
+static HANDLE g_mfaReqReady=nullptr;
+static HANDLE g_mfaMutex=nullptr;
+static std::deque<std::shared_ptr<MfaReq>> g_mfaPending;
+static volatile LONG g_exiting=0;            // forward declaration for prompt waits
 #include "sftp.inc"          // depends on postLog/FileInfo; defines g_sftp
 #include "webdav.inc"        // G-13: WinHTTP WebDAV client (PROPFIND/GET/PUT/...)
 #include "mastercrypto.inc"  // macdonald-13 主密码加密内核 (PBKDF2+AES-CBC)
@@ -930,13 +1087,17 @@ static bool isConn(){ return g_useSftp ? g_sftp.connected : (g_useWebdav ? g_web
 // ---- S-09 标签管理核心 ----
 // Ensure tab i exists with a materialised connection object and defaults.
 static TabCtx& ensureTab(int i){
-    while((int)g_tabs.size()<=i){ TabCtx t; g_tabs.push_back(std::move(t)); }
-    TabCtx& t=g_tabs[i];
+    while((int)g_tabs.size()<=i) g_tabs.push_back(std::make_unique<TabCtx>(g_nextTabId++));
+    TabCtx& t=*g_tabs[i];
     if(!t.ftp) t.ftp=std::make_unique<Ftp>();
     if(!t.sftp) t.sftp=std::make_unique<Sftp>();
     if(!t.webdav) t.webdav=std::make_unique<Webdav>();   // G-13
     if(t.localDir.empty()) t.localDir=g_defaultLocalDir;
     if(t.remoteDir.empty()) t.remoteDir="/";
+    // Xftp dual-pane: the very first blank tab is the local "桌面" docked left;
+    // every later tab is a remote connection docked right until dragged over.
+    if(i==0){ t.isLocal=true; t.pane=0; }
+    else { t.isLocal=false; if(t.pane!=0) t.pane=1; }
     // B-11: a freshly created tab starts with the global default auth/proxy
     // snapshot (FXP / test / URL connect paths that never call sessionConnect
     // still get the same proxy behaviour as before, instead of inheriting a
@@ -1051,9 +1212,17 @@ static std::string mpDecryptField(const std::string& stored){
 
 
 
-enum WCmd { WC_CONNECT, WC_LIST_REMOTE, WC_LIST_LOCAL, WC_UPLOAD, WC_DOWNLOAD, WC_MKDIR, WC_DELETE, WC_RENAME, WC_DISCONNECT, WC_QUIT, WC_CHMOD, WC_DOWNLOAD_DIR, WC_FXP, WC_DIRSIZE, WC_SEARCH };  // macdonald-07 + I-07 dir download + T-12 FXP + G-14 dir size + G-05 recursive search
-struct Work { WCmd cmd; std::string a,b,c; int port; int taskId=0; std::string ren; int tabIdx=0; int srcTab=-1; bool fromSession=false; };  // macdonald-07 (ren: T-08 rename-destination override); S-09 tabIdx: which tab this op belongs to; T-12 srcTab: source session tab for FXP; B-11 fromSession: auth snapshot already set by sessionConnect
-static HANDLE g_qMutex=nullptr;
+enum WCmd { WC_CONNECT, WC_LIST_REMOTE, WC_LIST_LOCAL, WC_UPLOAD, WC_DOWNLOAD, WC_MKDIR, WC_DELETE, WC_RENAME, WC_DISCONNECT, WC_QUIT, WC_CHMOD, WC_DOWNLOAD_DIR, WC_FXP, WC_DIRSIZE, WC_SEARCH, WC_KEEPALIVE };  // macdonald-07 + I-07 dir download + T-12 FXP + G-14 dir size + G-05 recursive search
+struct Work { WCmd cmd; std::string a,b,c; int port; int taskId=0; std::string ren; unsigned long long tabId=0; unsigned long long srcTabId=0; bool fromSession=false; int generation=0; unsigned long long connGeneration=0; };  // stable tab identities; indices are never persisted across queue/async boundaries
+static bool workConnStale(const Work& w){
+    return w.taskId>0 && w.connGeneration!=0 && g_workerCtx &&
+           w.connGeneration!=g_workerCtx->connGeneration;
+}
+// g_qMutex is declared with TabCtx so close/reorder helpers can share it.
+// H-09: auto-reset wake event for the control worker. Replaces the racy
+// SuspendThread/ResumeThread pairing (a resume issued before the thread actually
+// suspends was silently lost).
+static HANDLE g_qWake=nullptr;
 static std::vector<Work> g_q;
 static HANDLE g_worker=nullptr;
 
@@ -1068,6 +1237,8 @@ struct XferJob { Work w; HWND h; };
 static std::vector<HANDLE>    g_xferThreads;      // transfer worker thread handles
 static std::vector<Ftp>       g_xferFtp;          // one independent Ftp per transfer thread
 static std::vector<bool>      g_xferConnUp;       // slot has a live control connection
+static std::vector<unsigned long long> g_xferTabId; // session identity bound to each slot
+static std::vector<unsigned long long> g_xferConnGeneration; // connection epoch bound to each slot
 static CRITICAL_SECTION       g_xferCs;           // guards pool + connection creation
 static HANDLE                 g_xferSemaphore=nullptr; // slots = g_maxConcurrent
 static volatile LONG          g_xferActive=0;     // currently running transfers
@@ -1102,6 +1273,17 @@ struct XferTask {
     int  parentId=0;       // 0 = top-level task; else id of the directory task
     bool isDir=false;      // true for a directory (parent) task
     int  indent=0;         // list indent level (0 = top-level row)
+    unsigned long long tabId=0; // owning session; never a mutable vector index
+    int  generation=0;     // increment on retry; suppress duplicate terminal accounting
+    unsigned long long connGeneration=0; // session epoch for pooled FTP connections
+    bool scanDone=false;   // directory scan has finished posting known children
+    bool scanPosted=false; // UI received the final scan-completion message
+    int pendingScans=0;    // outstanding recursive WC_DOWNLOAD_DIR walks
+    bool finishPosted=false;
+    int  parentSettledGeneration=-1; // generation whose terminal state already decremented its parent
+    bool aggregateError=false; // any child failed; parent row reports ERROR
+    unsigned long long remoteMtime=0; // listing mtime (FILETIME) for resume identity
+    std::string remoteMtimeToken;     // FTP MDTM baseline for upload-resume retries
     // P-06: number of direct children still pending (not yet DONE/ERROR).
     // Maintained so a parent directory task can be aggregated in O(1) instead
     // of scanning the whole g_tasks map on every child completion.
@@ -1112,11 +1294,21 @@ struct XferTask {
     // schedule still applies).
     std::string targetDir;
     std::string schedTime;
+    std::string reason;     // 失败原因（队列「失败原因」列；重试/成功后清空）
 };
 static std::map<int,XferTask> g_tasks;      // id -> task (UI + worker, guarded by g_qMutex)
 static std::vector<int>       g_order;      // task ids in queue order
 static int g_nextTaskId=1;
 static int g_activeTaskId=0;                // task currently being transferred
+// 记录任务的失败原因。worker 在 postState(XS_ERROR) 之前调用；generation 不匹配
+// （任务已被重试）时丢弃，避免旧尝试的原因盖掉新尝试的。
+static void setTaskReason(int taskId,const std::string& why,int generation=0){
+    if(taskId<=0||why.empty()) return;
+    WaitForSingleObject(g_qMutex,INFINITE);
+    auto it=g_tasks.find(taskId);
+    if(it!=g_tasks.end() && (!generation || it->second.generation==generation)) it->second.reason=why;
+    ReleaseMutex(g_qMutex);
+}
 // ---- macdonald-05 传输队列暂停/恢复 ----
 static int  g_queuePaused=0;                // 1 = queue is paused
 static HANDLE g_resumeEvent=nullptr;        // signaled on resume; worker waits here
@@ -1127,23 +1319,28 @@ static int    g_schedEnabled=0;             // 1 = a schedule is armed
 // ---- T-08 覆盖策略：worker 遇到目标已存在时向 UI 线程发起询问 ----
 // ResolveAction matches the settings dropdown (g_overwritePolicy) plus its own
 // Skip/Rename decisions.
-enum ResAct { RA_OVERWRITE=0, RA_SKIP=1, RA_RENAME=2 };
+enum ResAct { RA_OVERWRITE=0, RA_SKIP=1, RA_RENAME=2, RA_RESUME=3 };
+struct CflAns {                              // UI -> worker (the answer)
+    ResAct act; std::string newName; bool applyAll;
+};
 struct CflReq {                              // worker -> UI (one prompt)
     std::string name;                        // conflicting file name
     std::string local;                       // full local target path
     std::string remote;                      // full remote target path
-    bool isUpload;                           // true=upload conflict, false=download
+    bool isUpload=false;                     // true=upload conflict, false=download
     std::string newName;                     // UI fills: rename destination (base name)
+    HANDLE ansEvent=nullptr;                 // H-07: per-request manual-reset signal
+    CflAns ans{RA_SKIP,std::string(),false}; // H-07: per-request answer
 };
-struct CflAns {                              // UI -> worker (the answer)
-    ResAct act; std::string newName; bool applyAll;
-};
-static HANDLE g_cflReqReady=nullptr;         // worker sets: prompt is on screen
-static HANDLE g_cflAnsReady=nullptr;         // UI sets: answer is available
-static HANDLE g_cflMutex=nullptr;            // guards the two blocks below
-static CflReq g_cflReq;
-static CflAns g_cflAns;
-static long g_exiting=0;                     // set on WM_DESTROY; unblocks a worker prompt
+static HANDLE g_cflReqReady=nullptr;         // worker sets: a prompt is pending
+static HANDLE g_cflAnsReady=nullptr;         // kept for WM_DESTROY wakeup
+static HANDLE g_cflMutex=nullptr;            // guards g_cflPending
+// H-07: one request object per waiting transfer. The previous single global
+// g_cflReq/g_cflAns pair let two concurrent transfers overwrite one another
+// and take the other transfer's Overwrite/Skip answer.
+static std::deque<std::shared_ptr<CflReq>> g_cflPending;
+static volatile LONG g_cflUiBusy=0;          // prevents re-entrant modal prompts
+// g_exiting is declared before sftp.inc so host-key waits can observe shutdown.
 // The engine consults this for "apply to all" so a single choice covers the batch.
 static int  g_cflApplyAll=0;                 // 0=no 1=overwrite-all 2=skip-all 3=rename-all
 
@@ -1213,25 +1410,42 @@ static const char* dirText(XferDir d){ return d==XD_UP?L(S_QDIR_UP):L(S_QDIR_DOW
 
 
 static volatile LONG g_busy=0;
+static volatile LONG g_shutdownStarted=0; // defined before enqueue()
 
-static void enqueue(WCmd c,const std::string& a="",const std::string& b="",const std::string& c2="",int port=21,int taskId=0,bool fromSession=false){
+static void enqueue(WCmd c,const std::string& a="",const std::string& b="",const std::string& c2="",int port=21,int taskId=0,bool fromSession=false,unsigned long long explicitTabId=0,int generation=0){
+    if(InterlockedCompareExchange(&g_shutdownStarted,0,0) && c!=WC_QUIT && c!=WC_DISCONNECT) return;
+    unsigned long long taskConnGeneration=0;
+    if(taskId>0){
+        WaitForSingleObject(g_qMutex,INFINITE);
+        auto ti=g_tasks.find(taskId);
+        if(ti!=g_tasks.end()){
+            if(!explicitTabId) explicitTabId=ti->second.tabId;
+            taskConnGeneration=ti->second.connGeneration;
+            if(!generation) generation=ti->second.generation;
+        }
+        ReleaseMutex(g_qMutex);
+    }
     Work w; w.cmd=c; w.a=a; w.b=b; w.c=c2; w.port=port; w.taskId=taskId; w.fromSession=fromSession;
-    w.tabIdx=g_inWorkerThread ? (g_workerTab>=0?g_workerTab:g_activeTab) : g_activeTab;   // S-09: bind the op to the tab it belongs to (worker enqueues use g_workerTab)
-    WaitForSingleObject(g_qMutex,INFINITE); g_q.push_back(w); ReleaseMutex(g_qMutex);
+    w.tabId=explicitTabId ? explicitTabId : (g_inWorkerThread ? g_workerTabId :
+        (g_activeTab>=0 && g_activeTab<(int)g_tabs.size()?g_tabs[g_activeTab]->id:0));
+    w.generation=generation;
+    w.connGeneration=taskConnGeneration;
+    WaitForSingleObject(g_qMutex,INFINITE); g_q.push_back(w); size_t qsize=g_q.size(); ReleaseMutex(g_qMutex);
     { FILE* f=diagOpen("craftFtp_debug.log","a");
-      if(f){ fprintf(f,"[enqueue] cmd=%d tab=%d fromSession=%d qsize=%zu worker=%p\n",
-        (int)c, w.tabIdx, (int)fromSession, g_q.size(), (void*)g_worker); fclose(f); } }
-    if(g_worker) ResumeThread(g_worker);
+      if(f){ fprintf(f,"[enqueue] cmd=%d tab=%llu fromSession=%d qsize=%zu worker=%p\n",
+        (int)c, w.tabId, (int)fromSession, qsize, (void*)g_worker); fclose(f); } }
+    if(g_qWake) SetEvent(g_qWake);
 }
 // T-12: FXP enqueue with an explicit source session tab (the tab whose remote
 // list the file is dragged from) and a destination tab (w.tabIdx, the tab whose
 // remote list it is dropped onto). The transfer runs server-to-server.
 static void enqueueFxp(const std::string& srcFile, const std::string& dstFile,
-                       const std::string& name, int srcTab, int dstTab, int taskId){
+                       const std::string& name, unsigned long long srcTabId,
+                       unsigned long long dstTabId, int taskId){
     Work w; w.cmd=WC_FXP; w.a=srcFile; w.b=dstFile; w.c=name; w.taskId=taskId;
-    w.tabIdx=dstTab; w.srcTab=srcTab;
+    w.tabId=dstTabId; w.srcTabId=srcTabId;
     WaitForSingleObject(g_qMutex,INFINITE); g_q.push_back(w); ReleaseMutex(g_qMutex);
-    if(g_worker) ResumeThread(g_worker);
+    if(g_qWake) SetEvent(g_qWake);
 }
 struct Session {
     std::string name,host,user,pass,proto;
@@ -1239,6 +1453,7 @@ struct Session {
     bool fav=false;
     // Xftp 1:1: folders group sessions (S-02); per-session keys/jump host (S-01).
     std::string folder, keyPath, jumpHost, jumpUser, comment;
+    int jumpPort=0;   // 0 = inherit global [sftp] jumpPort; >0 overrides per session
     // P0#8: dedicated jump-host password. Empty means "reuse the target password
     // when the jump user is the same account". Stored like `pass`: the raw value
     // on disk is kept in jumpPassStored so a locked vault never loses it.
@@ -1279,12 +1494,23 @@ static std::string g_autorunRemoteDir;
 // (--exit) makes the app close when that transfer finishes.
 static std::string g_autorunUploadLocal, g_autorunUploadRemote;
 static int g_autorunExit=0;
+// Connect failures used to be visible only in the hidden log page, so a failed
+// double-click looked like nothing happened at all. Surface the reason in the
+// UI thread (scripted runs stay headless).
+static void postConnFail(HWND h,const std::string& m){
+    if(g_autorunExit) return;
+    postMsg(h,WM_APP_CONNFAIL,0,(LPARAM)new std::string(m));
+}
+static int g_exitCode=0;
+static bool g_abnormalThreadExit=false; // a worker outlived shutdown; let OS reclaim process resources
 // F-08: Shell "upload with craftFtp" passes a '|'-separated list of files.
 // These are enqueued in order after connect; the last task id is remembered
 // so --exit still closes the app when the batch finishes.
 static std::vector<std::string> g_autorunUploadFiles;
 static int g_autorunUploadTotal=0, g_autorunUploadDone=0;
-static int g_autorunUploadTaskId=0;
+static int g_autorunUploadTaskId=0; // 0 when no batch; -1 when tracking a batch
+static std::vector<int> g_autorunTaskIds;
+static bool g_autorunConnectHandled=false;
 // T-12: FXP scripted test. --fxp <srcFile> <dstFile> sets these; the source
 // and destination sessions both use CRAFTFTP_FXP_HOST (default 127.0.0.1:2124),
 // CRAFTFTP_FXP_USER (default test), CRAFTFTP_FXP_PASS (default test). After the
@@ -1294,9 +1520,68 @@ static std::string g_autorunFxpSrc, g_autorunFxpDst;
 static int g_autorunFxp=0;
 static std::string g_sessionsPath;
 static std::string iniGet(const std::string& path,const std::string& sec,const std::string& key,const char* def){
-    char buf[512]; GetPrivateProfileStringA(sec.c_str(),key.c_str(),def,buf,512,path.c_str()); return buf;
+    // M-: long ciphertext / keyPath values were silently truncated by the fixed
+    // char[512], and the next save wrote back the truncated value.
+    std::vector<char> buf(4096);
+    for(;;){
+        DWORD n=GetPrivateProfileStringA(sec.c_str(),key.c_str(),def,buf.data(),(DWORD)buf.size(),path.c_str());
+        if(n<buf.size()-1) return std::string(buf.data(),n);
+        buf.resize(buf.size()*2);
+    }
 }
 static void saveSessions();   // 前置声明：供 loadSessions 首次种子会话使用
+
+// H-14: changing the master password while the vault is locked. At startup the
+// in-memory s.pass is empty but passStored holds ciphertext under the OLD key.
+// Saving the new verifier without first decrypting those records writes the old
+// ciphertext alongside a new verifier -> the credentials are lost forever.
+// Decrypt explicitly with the CURRENT password (no global state touched), then
+// saveSessions() re-encrypts every field under the new keys.
+static bool mpMigrateForNewPassword(const std::string& cur,std::string& why){
+    // Also runs when enabling protection for the first time: records may
+    // currently be DPAPI/plaintext, and must be captured before keys change.
+    (void)cur;
+    std::vector<BYTE> vs=mpB64dec(g_masterVerifySalt);
+    std::vector<BYTE> es=mpB64dec(g_masterEncSalt);
+    BYTE oldKey[32]={}, oldV3Key[32]={};
+    bool haveV2=!vs.empty() && mpDeriveKey(cur,vs.data(),(ULONG)vs.size(),100000,oldKey);
+    bool haveV3=!es.empty() && mpDeriveKey(cur,es.data(),(ULONG)es.size(),150000,oldV3Key);
+    auto dec=[&](const std::string& stored)->std::string{
+        if(stored.empty()) return std::string();
+        if(stored.rfind(DP_ENC_PREFIX,0)==0)
+            return dpUnprotect(stored.substr(strlen(DP_ENC_PREFIX)));
+        if(!mpIsEncrypted(stored)) return stored;
+        if(stored.rfind(MP_ENC_V3_PREFIX,0)==0)
+            return haveV3?mpDecryptV3(stored.substr(strlen(MP_ENC_V3_PREFIX)),oldV3Key):std::string();
+        if(stored.rfind(MP_ENC_V2_PREFIX,0)==0)
+            return haveV2?mpDecryptV2(stored.substr(strlen(MP_ENC_V2_PREFIX)),oldKey):std::string();
+        return mpDecrypt(stored.substr(strlen(MP_ENC_PREFIX)),cur);
+    };
+    bool ok=true;
+    for(auto& s:g_sessions){
+        if(s.pass.empty() && !s.passStored.empty()){
+            s.pass=dec(s.passStored);
+            if(s.pass.empty() && mpIsEncrypted(s.passStored)) ok=false;
+        }
+        if(s.jumpPass.empty() && !s.jumpPassStored.empty()){
+            s.jumpPass=dec(s.jumpPassStored);
+            if(s.jumpPass.empty() && mpIsEncrypted(s.jumpPassStored)) ok=false;
+        }
+    }
+    for(auto& p:g_profiles){
+        if(p.pass.empty() && !p.passStored.empty()){
+            p.pass=dec(p.passStored);
+            if(p.pass.empty() && mpIsEncrypted(p.passStored)) ok=false;
+        }
+    }
+    // Proxy password is stored in app settings, not sessions.ini.
+    if(g_cfgSocksPass.empty() && !g_cfgSocksPassStored.empty()){
+        g_cfgSocksPass=dec(g_cfgSocksPassStored);
+        if(g_cfgSocksPass.empty() && mpIsEncrypted(g_cfgSocksPassStored)) ok=false;
+    }
+    if(!ok) why="Some saved passwords could not be decrypted with the current master password; the master password was not changed.";
+    return ok;
+}
 static void loadSessions(){
     g_sessions.clear();    char dir[MAX_PATH]; GetModuleFileNameA(nullptr,dir,MAX_PATH); std::string p=dir; auto sl=p.find_last_of(R"(\)"); g_sessionsPath=p.substr(0,sl+1)+"sessions.ini";
     int n=GetPrivateProfileIntA("sessions","count",0,g_sessionsPath.c_str());
@@ -1317,6 +1602,7 @@ static void loadSessions(){
         s.keyPath=iniGet(g_sessionsPath,sec,"keyPath","");
         s.jumpHost=iniGet(g_sessionsPath,sec,"jumpHost","");
         s.jumpUser=iniGet(g_sessionsPath,sec,"jumpUser","");
+        s.jumpPort=GetPrivateProfileIntA(sec,"jumpPort",0,g_sessionsPath.c_str());
         // P0#8: jump-host password, encrypted like `pass`.
         s.jumpPass=iniGet(g_sessionsPath,sec,"jumpPass","");
         s.jumpPassStored=s.jumpPass;
@@ -1363,6 +1649,32 @@ static void loadSessions(){
         saveSessions();
     }
 }
+// Write one whole section in a single call. WritePrivateProfileStringA rewrites
+// the file per key, so N sessions x ~15 keys meant thousands of file writes and
+// a visible stall on a large session list.
+static void iniWriteSection(const char* sec,const std::vector<std::pair<std::string,std::string>>& kv){
+    std::string buf;
+    for(const auto& e:kv){ buf+=e.first; buf+='='; buf+=e.second; buf.push_back('\0'); }
+    buf.push_back('\0');
+    WritePrivateProfileSectionA(sec,buf.c_str(),g_sessionsPath.c_str());
+}
+// Drop sections left behind by deleted entries. Saving only rewrites the indices
+// that still exist, so a deleted session kept its ciphertext on disk forever.
+// Only "<prefix><digits>" sections are considered, so the "sessions"/"hostkeys"
+// count sections are never touched.
+static void iniPruneSections(const char* prefix,int keep){
+    std::vector<char> buf(65536,'\0');
+    DWORD n=GetPrivateProfileSectionNamesA(buf.data(),(DWORD)buf.size(),g_sessionsPath.c_str());
+    if(n==0) return;
+    size_t plen=strlen(prefix);
+    for(const char* p=buf.data(); p<buf.data()+n; p+=strlen(p)+1){
+        if(strncmp(p,prefix,plen)!=0) continue;
+        const char* num=p+plen; char* end=nullptr;
+        long idx=strtol(num,&end,10);
+        if(end==num||*end!='\0') continue;                 // not "<prefix><digits>"
+        if(idx>=keep) WritePrivateProfileStringA(p,nullptr,nullptr,g_sessionsPath.c_str());
+    }
+}
 static void saveSessions(){
     char cnt[16]; sprintf(cnt,"%d",(int)g_sessions.size());
     WritePrivateProfileStringA("sessions","count",cnt,g_sessionsPath.c_str());
@@ -1373,64 +1685,48 @@ static void saveSessions(){
     // P-13: persist (or remove, when the password is disabled) the v3 key salt.
     WritePrivateProfileStringA("master","encSalt",g_masterEncSalt.c_str(),g_sessionsPath.c_str());
     for(size_t i=0;i<g_sessions.size();i++){ char sec[32]; sprintf(sec,"session%d",(int)i); auto& s=g_sessions[i];
-        WritePrivateProfileStringA(sec,"name",s.name.c_str(),g_sessionsPath.c_str());
-        WritePrivateProfileStringA(sec,"host",s.host.c_str(),g_sessionsPath.c_str());
-        WritePrivateProfileStringA(sec,"user",s.user.c_str(),g_sessionsPath.c_str());
         // P0#4: while the master password is locked, write back the stored
-        // ciphertext untouched instead of leaking the in-memory plaintext.
-        { std::string enc=mpEncryptField(s.pass);
-          if(enc.empty()){
-              // Either (a) locked, s.pass="" — keep s.passStored's ciphertext;
-              // or    (b) unlocked and s.pass="" — also keep whatever was stored.
-              // In neither case may we write back an empty string, because that
-              // would silently nuke the ciphertext on disk.
-              enc = s.passStored;
-              if(enc.empty()) enc="";   // genuinely empty, leave as-is
-          }
-          WritePrivateProfileStringA(sec,"pass",enc.c_str(),g_sessionsPath.c_str()); }
-        char pb[16]; sprintf(pb,"%d",s.port); WritePrivateProfileStringA(sec,"port",pb,g_sessionsPath.c_str());
-        WritePrivateProfileStringA(sec,"proto",s.proto.c_str(),g_sessionsPath.c_str());
-        WritePrivateProfileStringA(sec,"fav",s.fav?"1":"0",g_sessionsPath.c_str()); }  // macdonald-04
-    for(size_t i=0;i<g_sessions.size();i++){ char sec[32]; sprintf(sec,"session%d",(int)i); auto& s=g_sessions[i];
-        WritePrivateProfileStringA(sec,"folder",s.folder.c_str(),g_sessionsPath.c_str());
-        WritePrivateProfileStringA(sec,"keyPath",s.keyPath.c_str(),g_sessionsPath.c_str());
-        WritePrivateProfileStringA(sec,"jumpHost",s.jumpHost.c_str(),g_sessionsPath.c_str());
-        WritePrivateProfileStringA(sec,"jumpUser",s.jumpUser.c_str(),g_sessionsPath.c_str());
-        // P0#8: store the jump password encrypted; when the vault is locked and
-        // we cannot re-encrypt, keep the previously stored ciphertext.
-        { std::string jenc;
-          if(s.jumpPass.empty()) jenc.clear();
-          else { jenc=mpEncryptField(s.jumpPass); if(jenc.empty()) jenc=s.jumpPassStored; }
-          WritePrivateProfileStringA(sec,"jumpPass",jenc.c_str(),g_sessionsPath.c_str()); }
-        WritePrivateProfileStringA(sec,"comment",s.comment.c_str(),g_sessionsPath.c_str());
-        WritePrivateProfileStringA(sec,"profile",s.profile.c_str(),g_sessionsPath.c_str()); }  // S-03
+        // ciphertext untouched instead of leaking the in-memory plaintext. An
+        // empty result must never be written back, because that would silently
+        // nuke the ciphertext on disk.
+        std::string enc=mpEncryptField(s.pass);
+        if(enc.empty()) enc=s.passStored;
+        // P0#8: jump password, encrypted the same way; when the vault is locked
+        // and re-encryption is impossible, keep the stored ciphertext.
+        std::string jenc;
+        if(!s.jumpPass.empty()){ jenc=mpEncryptField(s.jumpPass); if(jenc.empty()) jenc=s.jumpPassStored; }
+        char pb[16]; sprintf(pb,"%d",s.port);
+        char jpb[16]; sprintf(jpb,"%d",s.jumpPort);
+        iniWriteSection(sec,{{"name",s.name},{"host",s.host},{"user",s.user},{"pass",enc},
+                             {"port",pb},{"proto",s.proto},{"fav",s.fav?"1":"0"},      // macdonald-04
+                             {"folder",s.folder},{"keyPath",s.keyPath},{"jumpHost",s.jumpHost},
+                             {"jumpUser",s.jumpUser},{"jumpPort",jpb},{"jumpPass",jenc},{"comment",s.comment},
+                             {"profile",s.profile}}); }                                   // S-03
+    iniPruneSections("session",(int)g_sessions.size());
     // S-03: persist authentication profiles (authprofile0..N).
     { char pc[16]; sprintf(pc,"%d",(int)g_profiles.size());
       WritePrivateProfileStringA("authprofiles","count",pc,g_sessionsPath.c_str());
       for(size_t i=0;i<g_profiles.size();i++){ char sec[32]; sprintf(sec,"authprofile%d",(int)i); auto& p=g_profiles[i];
-        WritePrivateProfileStringA(sec,"name",p.name.c_str(),g_sessionsPath.c_str());
-        WritePrivateProfileStringA(sec,"user",p.user.c_str(),g_sessionsPath.c_str());
-        { std::string enc=mpEncryptField(p.pass);
-          if(enc.empty()) enc=p.passStored;
-          WritePrivateProfileStringA(sec,"pass",enc.c_str(),g_sessionsPath.c_str()); }
-        WritePrivateProfileStringA(sec,"keyPath",p.keyPath.c_str(),g_sessionsPath.c_str());
-        WritePrivateProfileStringA(sec,"certPath",p.certPath.c_str(),g_sessionsPath.c_str());
-        WritePrivateProfileStringA(sec,"comment",p.comment.c_str(),g_sessionsPath.c_str()); } }
+        std::string enc=mpEncryptField(p.pass);
+        if(enc.empty()) enc=p.passStored;
+        iniWriteSection(sec,{{"name",p.name},{"user",p.user},{"pass",enc},
+                             {"keyPath",p.keyPath},{"certPath",p.certPath},{"comment",p.comment}}); }
+      iniPruneSections("authprofile",(int)g_profiles.size()); }
     // S-02: persist folder-level inheritable attributes (folder0..N).
     { char fc[16]; sprintf(fc,"%d",(int)g_folders.size());
       WritePrivateProfileStringA("folders","count",fc,g_sessionsPath.c_str());
       for(size_t i=0;i<g_folders.size();i++){ char sec[32]; sprintf(sec,"folder%d",(int)i); auto& f=g_folders[i];
-        WritePrivateProfileStringA(sec,"name",f.name.c_str(),g_sessionsPath.c_str());
-        WritePrivateProfileStringA(sec,"proto",f.proto.c_str(),g_sessionsPath.c_str());
-        char pb[16]; sprintf(pb,"%d",f.port); WritePrivateProfileStringA(sec,"port",pb,g_sessionsPath.c_str()); } }
+        char pb[16]; sprintf(pb,"%d",f.port);
+        iniWriteSection(sec,{{"name",f.name},{"proto",f.proto},{"port",pb}}); }
+      iniPruneSections("folder",(int)g_folders.size()); }
     // S-06: persist known SSH host keys ([hostkeys] "host:port"="sha256 fp").
     { std::lock_guard<std::mutex> lk(g_knownHostsMu);
       char kn[16]; sprintf(kn,"%d",(int)g_knownHosts.size());
       WritePrivateProfileStringA("hostkeys","count",kn,g_sessionsPath.c_str());
       int idx=0;
       for(auto& kv : g_knownHosts){ char sec[32]; sprintf(sec,"hostkey%d",idx++);
-        WritePrivateProfileStringA(sec,"host",kv.first.c_str(),g_sessionsPath.c_str());
-        WritePrivateProfileStringA(sec,"fingerprint",kv.second.c_str(),g_sessionsPath.c_str()); } }
+        iniWriteSection(sec,{{"host",kv.first},{"fingerprint",kv.second}}); }
+      iniPruneSections("hostkey",(int)g_knownHosts.size()); }
 }
 // macdonald-04: sync the bookmark submenu labels (g_favLabels) from g_sessions.
 // Call before every BuildLangMenu() so the File>Bookmarks menu reflects current favs.
@@ -1724,7 +2020,10 @@ static const char* encName(int e){ return e==1?"GBK":(e==2?"Shift-JIS":"UTF-8");
 static void logLine(const std::string& m,int level=LOG_INFO);   // forward decl (defined later)
 static std::string selectedName(HWND lv);    // fwd decl (defined later)
 static std::string remoteJoin(const std::string& dir,const std::string& name);  // fwd decl
-static int queueAdd(HWND hwnd,XferDir dir,const std::string& name,const std::string& local,const std::string& remote,unsigned long long total,int parentId=0,bool isDir=false);  // fwd decl (macdonald-06)
+static int queueAdd(HWND hwnd,XferDir dir,const std::string& name,const std::string& local,const std::string& remote,unsigned long long total,int parentId=0,bool isDir=false,unsigned long long remoteMtime=0,unsigned long long ownerTabId=0);  // fwd decl
+static void maybeFinishDirectoryTask(int pid,int generation=0); // UI thread, g_qMutex held
+static void updateTaskRow(int id);             // UI thread, g_qMutex held
+static void queueUpdateBar(int taskId);        // UI thread, g_qMutex held
 static INT_PTR CALLBACK settingsDlgProc(HWND dlg,UINT m,WPARAM wp,LPARAM){
     switch(m){
         case WM_INITDIALOG:{
@@ -1827,8 +2126,12 @@ static void showXfer(HWND h){ DialogBoxParamW(GetModuleHandleW(nullptr),MAKEINTR
 static void showSocks(HWND h){ DialogBoxParamW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(105),h,socksDlgProc,0); }
 static void showSftp(HWND h){ DialogBoxParamW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(106),h,sftpDlgProc,0); }
 
-// P2#38: "Send keep-alive (NOOP)" and its interval were stored and never used.
-// A 1 s timer checks the deadline; only the worker's own connection is touched.
+// P0#15: the timer must never do blocking I/O. NOOP/readReply can block up to
+// 60s and the SFTP path needs the session lock, which a transfer can hold for a
+// whole file — both froze the UI. The timer only decides WHEN; the worker does
+// the actual heartbeat. g_keepAliveQueued prevents piling up heartbeats while
+// the worker is busy.
+static volatile LONG g_keepAliveQueued=0;
 static void keepAliveTick(){
     static DWORD lastSent=0;
     if(!g_keepAlive) return;
@@ -1837,25 +2140,9 @@ static void keepAliveTick(){
     DWORD interval=(DWORD)((g_keepAliveSec>0?g_keepAliveSec:30)*1000);
     if(lastSent==0){ lastSent=now; return; }
     if(now-lastSent<interval) return;
-    if(g_useSftp){
-        // P-07: SFTP had no keep-alive at all, so a long-idle NAT/firewall could
-        // drop the TCP session and the next transfer would fail spuriously.
-        // libssh2_keepalive_send writes a keepalive request on the SSH channel;
-        // guard with the per-tab lock so we never interleave with a transfer.
-        if(g_sftp.connected && g_sftp.sess){
-            sftpCsLock();
-            int secsNext=0;
-            libssh2_keepalive_send(g_sftp.sess, &secsNext);
-            sftpCsUnlock();
-        }
-        lastSent=now;
-        return;
-    }
-    if(!g_ftp.connected) return;
+    if(InterlockedCompareExchange(&g_keepAliveQueued,1,0)!=0) return;
     lastSent=now;
-    // NOOP on the control channel keeps NAT/session state alive.
-    g_ftp.sendCmd("NOOP");
-    g_ftp.readReply();
+    enqueue(WC_KEEPALIVE);
 }
 
 // ---- T-08: worker asks the UI thread how to resolve a destination conflict ----
@@ -1870,8 +2157,9 @@ static void cflInit(){
 // S-06: initialize the host-key confirmation events (called from WM_CREATE).
 static void hkInit(){
     g_hkReqReady=CreateEventW(nullptr,FALSE,FALSE,nullptr);
-    g_hkAnsReady=CreateEventW(nullptr,FALSE,FALSE,nullptr);
     g_hkMutex=CreateMutexW(nullptr,FALSE,nullptr);
+    g_mfaReqReady=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+    g_mfaMutex=CreateMutexW(nullptr,FALSE,nullptr);
 }
 static std::string genUniqueName(const std::string& name){
     std::string stem=name, ext;
@@ -1951,8 +2239,9 @@ static INT_PTR CALLBACK cflDlgProc(HWND dlg,UINT m,WPARAM wp,LPARAM lp){
             SetFocus(GetDlgItem(dlg,IDOK));
             return FALSE; }
         case WM_COMMAND:
-            if(LOWORD(wp)==IDOK||LOWORD(wp)==5103||LOWORD(wp)==5104){
-                ctx->act = LOWORD(wp)==IDOK?RA_OVERWRITE:(LOWORD(wp)==5103?RA_SKIP:RA_RENAME);
+            if(LOWORD(wp)==IDOK||LOWORD(wp)==5103||LOWORD(wp)==5104||LOWORD(wp)==5107){
+                ctx->act = LOWORD(wp)==IDOK?RA_OVERWRITE:(LOWORD(wp)==5103?RA_SKIP:
+                           (LOWORD(wp)==5107?RA_RESUME:RA_RENAME));
                 ctx->applyAll = IsDlgButtonChecked(dlg,5105)==BST_CHECKED;
                 if(ctx->act==RA_RENAME){
                     int n=(int)SendMessageW(GetDlgItem(dlg,5106),WM_GETTEXTLENGTH,0,0);
@@ -1975,7 +2264,7 @@ static INT_PTR CALLBACK cflDlgProc(HWND dlg,UINT m,WPARAM wp,LPARAM lp){
 static void showConflictDialog(HWND parent,CflCtx& ctx){
     HGLOBAL hg=GlobalAlloc(GMEM_ZEROINIT,8192); LPDLGTEMPLATE t=(LPDLGTEMPLATE)hg;
     t->style=WS_POPUP|WS_CAPTION|WS_SYSMENU|DS_MODALFRAME|DS_CENTER;
-    t->dwExtendedStyle=0; t->cdit=8; t->cx=310; t->cy=150;
+    t->dwExtendedStyle=0; t->cdit=9; t->cx=390; t->cy=150;
     WORD* w=(WORD*)(t+1); *w++=0; *w++=0; *w++=0;        // menu/class/title = none
     // Emits one dialog item: 0xFFFF-prefixed class + 0-terminated title.
     #define CFL_ITEM(cls,style_,x_,y_,cx_,cy_,id_,title_) { \
@@ -1989,14 +2278,15 @@ static void showConflictDialog(HWND parent,CflCtx& ctx){
     std::wstring msg=DW(ctx.req.isUpload?DK_UP_EXISTS:DK_CFL_EXISTS);
     msg+=L"\r\n";
     msg+=(ctx.req.isUpload?utf8ToWide(ctx.req.remote):utf8ToWide(ctx.req.local));
-    CFL_ITEM(0x0082, WS_CHILD|WS_VISIBLE|WS_GROUP, 10,8,290,36, 5100, msg)               // static text
+    CFL_ITEM(0x0082, WS_CHILD|WS_VISIBLE|WS_GROUP, 10,8,370,36, 5100, msg)               // static text
     CFL_ITEM(0x0082, WS_CHILD|WS_VISIBLE,          10,50,150,10, 5101, DW(DK_CFL_PROMPT))// prompt
     CFL_ITEM(0x0082, WS_CHILD|WS_VISIBLE,          10,70,58,10,  5102, DW(DK_RENAME_TO)) // "New name:"
-    CFL_ITEM(0x0081, WS_CHILD|WS_VISIBLE|WS_BORDER|WS_TABSTOP|ES_AUTOHSCROLL, 70,68,230,14, 5106,
+    CFL_ITEM(0x0081, WS_CHILD|WS_VISIBLE|WS_BORDER|WS_TABSTOP|ES_AUTOHSCROLL, 70,68,310,14, 5106,
              utf8ToWide(genUniqueName(ctx.req.name)))                                    // edit
     CFL_ITEM(0x0080, WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_PUSHBUTTON|BS_DEFPUSHBUTTON, 10,96,86,14, IDOK,    DW(DK_CFL_OVERWRITE))
-    CFL_ITEM(0x0080, WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_PUSHBUTTON,                 100,96,86,14, 5103,   DW(DK_CFL_SKIP))
-    CFL_ITEM(0x0080, WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_PUSHBUTTON,                 190,96,86,14, 5104,   DW(DK_CFL_RENAME))
+    CFL_ITEM(0x0080, WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_PUSHBUTTON,                 100,96,86,14, 5107,   DW(DK_CFL_RESUME))
+    CFL_ITEM(0x0080, WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_PUSHBUTTON,                 190,96,86,14, 5103,   DW(DK_CFL_SKIP))
+    CFL_ITEM(0x0080, WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_PUSHBUTTON,                 280,96,100,14,5104,   DW(DK_CFL_RENAME))
     CFL_ITEM(0x0080, WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_AUTOCHECKBOX,               10,118,290,12, 5105,  DW(DK_CFL_APPLYALL))
     #undef CFL_ITEM
     // The template caption is empty; set the real title after creation.
@@ -2005,68 +2295,134 @@ static void showConflictDialog(HWND parent,CflCtx& ctx){
     if(r!=IDOK){ ctx.act=RA_SKIP; ctx.applyAll=false; }
     // If the user renamed, the worker expects a plain file name to substitute.
 }
-// Worker side: fill the request, signal the UI, then block until it answers.
+// Worker side: allocate a private request, signal the UI, block on THIS
+// request's event. H-07: no more shared answer slot, so concurrent transfers
+// cannot steal each other's Overwrite/Skip decision.
 static void askConflict(HWND h,const std::string& name,const std::string& a,
                         const std::string& b,bool isUpload,CflAns& ans){
     (void)h;
+    auto rq=std::make_shared<CflReq>();
+    rq->name=name; rq->local=isUpload?a:b;
+    rq->remote=isUpload?b:a; rq->isUpload=isUpload;
+    rq->newName.clear();
+    rq->ansEvent=CreateEventW(nullptr,TRUE,FALSE,nullptr);  // manual reset
     WaitForSingleObject(g_cflMutex,INFINITE);
-    g_cflReq.name=name; g_cflReq.local=isUpload?a:b;
-    g_cflReq.remote=isUpload?b:a; g_cflReq.isUpload=isUpload;
-    g_cflReq.newName.clear();
-    ResetEvent(g_cflAnsReady);
-    SetEvent(g_cflReqReady);
+    g_cflPending.push_back(rq);
     ReleaseMutex(g_cflMutex);
+    SetEvent(g_cflReqReady);
     // Wait for the UI to answer (or process exit) — the worker is idle anyway.
     for(;;){
-        DWORD wr=WaitForSingleObject(g_cflAnsReady,500);
-        if(wr==WAIT_OBJECT_0) break;
-        if(g_exiting){ ans.act=RA_SKIP; ans.applyAll=false; return; }
+        if(WaitForSingleObject(rq->ansEvent,500)==WAIT_OBJECT_0) break;
+        if(g_exiting){ ans.act=RA_SKIP; ans.applyAll=false; ans.newName.clear(); break; }
     }
-    WaitForSingleObject(g_cflMutex,INFINITE);
-    ans=g_cflAns;
-    ReleaseMutex(g_cflMutex);
+    ans=rq->ans;                 // shared_ptr keeps the object alive if the UI
+    CloseHandle(rq->ansEvent);   // is still inspecting it during shutdown
     if(ans.applyAll){
-        g_cflApplyAll=(ans.act==RA_OVERWRITE)?1:(ans.act==RA_SKIP?2:3);
+        g_cflApplyAll=(ans.act==RA_OVERWRITE)?1:(ans.act==RA_SKIP?2:(ans.act==RA_RENAME?3:(ans.act==RA_RESUME?4:0)));
     }
 }
-// ---- T-08: UI thread answers the worker's conflict prompt (WM_APP_CFLRES) ----
+// ---- T-08: UI thread answers the worker's conflict prompt ----
 static void askConflictUI(HWND h){
-    CflCtx ctx; ctx.act=RA_SKIP; ctx.applyAll=false;
     WaitForSingleObject(g_cflMutex,INFINITE);
-    ctx.req=g_cflReq;
+    if(g_cflPending.empty()){ ReleaseMutex(g_cflMutex); return; }
+    auto rq=g_cflPending.front();
+    g_cflPending.pop_front();
     ReleaseMutex(g_cflMutex);
+    CflCtx ctx; ctx.act=RA_SKIP; ctx.applyAll=false; ctx.req=*rq;
     showConflictDialog(h,ctx);
-    // Write the answer back to the worker.
-    WaitForSingleObject(g_cflMutex,INFINITE);
-    g_cflAns.act=ctx.act; g_cflAns.applyAll=ctx.applyAll;
-    g_cflAns.newName = (ctx.act==RA_RENAME)?ctx.req.newName:std::string();
-    ReleaseMutex(g_cflMutex);
-    SetEvent(g_cflAnsReady);
+    // Write the answer back to the requesting worker only.
+    rq->ans.act=ctx.act; rq->ans.applyAll=ctx.applyAll;
+    rq->ans.newName=(ctx.act==RA_RENAME)?ctx.req.newName:std::string();
+    SetEvent(rq->ansEvent);
 }
 
 // ---- S-06: UI thread answers the worker's host-key prompt (WM_APP_HOSTKEY) ----
 // Shows a Yes(remember)/No(this time)/Cancel(reject) prompt with the server's
 // fingerprint and writes the answer back to the blocked worker.
 static void askHostKeyUI(HWND h){
-    HostKeyReq req;
+    std::shared_ptr<HostKeyReq> req;
     WaitForSingleObject(g_hkMutex,INFINITE);
-    req = g_hkReq;
+    if(!g_hkPending.empty()){ req=g_hkPending.front(); g_hkPending.pop_front(); }
     ReleaseMutex(g_hkMutex);
+    if(!req) return;
     std::wstring msg = DW(DK_HK_UNKNOWN) + L"\n\n"
-        + DW(DK_HOST) + L" " + utf8ToWide(req.hostPort) + L"\n"
-        + DW(DK_HK_ALGO) + L": " + utf8ToWide(req.typeStr) + L"\n"
-        + DW(DK_HK_FP) + L": SHA256:" + utf8ToWide(req.fingerprint) + L"\n\n"
+        + DW(DK_HOST) + L" " + utf8ToWide(req->hostPort) + L"\n"
+        + DW(DK_HK_ALGO) + L": " + utf8ToWide(req->typeStr) + L"\n"
+        + DW(DK_HK_FP) + L": SHA256:" + utf8ToWide(req->fingerprint) + L"\n\n"
         + DW(DK_HK_HINT) + L"\n\n"
         + L"[" + DW(DK_HK_REMEMBER) + L"]  /  [" + DW(DK_HK_THIS) + L"]  /  [" + DW(DK_HK_REJECT) + L"]";
     int r = MessageBoxW(h, msg.c_str(), DW(DK_HK_TITLE).c_str(), MB_YESNOCANCEL|MB_ICONQUESTION);
-    int act = -1;
-    if(r == IDYES) act = 1;        // remember + trust
-    else if(r == IDNO) act = 0;    // this time only
-    else act = -1;                 // cancel / reject
-    WaitForSingleObject(g_hkMutex,INFINITE);
-    g_hkAns.act = act;
-    ReleaseMutex(g_hkMutex);
-    SetEvent(g_hkAnsReady);
+    if(r == IDYES) req->act = 1;        // remember + trust
+    else if(r == IDNO) req->act = 0;    // this time only
+    else req->act = -1;                 // cancel / reject
+    SetEvent(req->ansEvent);
+}
+
+// ---- MFA: UI dialog answers the worker's keyboard-interactive challenge ----
+static INT_PTR CALLBACK mfaDlgProc(HWND dlg,UINT msg,WPARAM wp,LPARAM lp){
+    MfaReq* req=(MfaReq*)lp;
+    const int edits[]={4321,4322,4323,4324};
+    const int labels[]={4311,4312,4313,4314};
+    if(msg==WM_INITDIALOG){
+        SetWindowTextW(dlg,DW(DK_MFA_TITLE).c_str());
+        SetDlgItemTextW(dlg,4330,DW(DK_MFA_SHOW).c_str());
+        std::wstring info;
+        if(!req->name.empty())     info=utf8ToWide(req->name);
+        if(!req->instruction.empty()){
+            if(!info.empty()) info+=L"\n";
+            info+=utf8ToWide(req->instruction);
+        }
+        SetDlgItemTextW(dlg,4301,info.c_str());
+        for(int i=0;i<4;++i){
+            if((size_t)i<req->prompts.size()){
+                std::string p=req->prompts[i].empty()?("Verify "+std::to_string(i+1)):req->prompts[i];
+                SetDlgItemTextW(dlg,labels[i],utf8ToWide(p).c_str());
+                SendMessageW(GetDlgItem(dlg,edits[i]),EM_SETPASSWORDCHAR,(WPARAM)'*',0);
+            }else{
+                ShowWindow(GetDlgItem(dlg,labels[i]),SW_HIDE);
+                ShowWindow(GetDlgItem(dlg,edits[i]),SW_HIDE);
+            }
+        }
+        SetTimer(dlg,1,120000,nullptr);   // never let the worker wait forever
+        return TRUE;
+    }
+    if(msg==WM_TIMER){ EndDialog(dlg,IDCANCEL); return TRUE; }
+    if(msg==WM_COMMAND){
+        int id=LOWORD(wp);
+        if(id==4330){
+            bool plain=IsDlgButtonChecked(dlg,4230)==BST_CHECKED;
+            for(int i=0;i<4;++i){ HWND e=GetDlgItem(dlg,edits[i]);
+                if(e){ SendMessageW(e,EM_SETPASSWORDCHAR,plain?0:(WPARAM)'*',0);
+                       InvalidateRect(e,nullptr,TRUE); } }
+            return TRUE;
+        }
+        if(id==IDOK || id==IDCANCEL){
+            req->ok=(id==IDOK);
+            if(req->ok){
+                req->answers.clear();
+                for(size_t i=0;i<req->prompts.size() && i<4;++i){
+                    wchar_t b[256]={0};
+                    GetDlgItemTextW(dlg,edits[i],b,256);
+                    req->answers.push_back(wideToUtf8(b));
+                }
+            }
+            KillTimer(dlg,1);
+            EndDialog(dlg,id); return TRUE;
+        }
+    }
+    if(msg==WM_CLOSE){ req->ok=false; EndDialog(dlg,IDCANCEL); return TRUE; }
+    return FALSE;
+}
+static void askMfaUI(HWND h){
+    std::shared_ptr<MfaReq> req;
+    WaitForSingleObject(g_mfaMutex,INFINITE);
+    if(!g_mfaPending.empty()){ req=g_mfaPending.front(); g_mfaPending.pop_front(); }
+    ReleaseMutex(g_mfaMutex);
+    if(!req) return;
+    // The local shared_ptr keeps the request alive if the worker times out
+    // before this dialog is dismissed.
+    DialogBoxParamW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(120),h,mfaDlgProc,(LPARAM)req.get());
+    SetEvent(req->ansEvent);
 }
 
 // ---- T-04 并发传输核心 -----------------------------------------------------
@@ -2096,8 +2452,21 @@ static void waitTaskSchedule(int taskId){
     }
 }
 static bool runUpload(HWND h,const Work& w,Ftp* ftp){
-    postState(h,w.taskId,XS_ACTIVE);
+    if(w.generation>0 && w.taskId>0){
+        WaitForSingleObject(g_qMutex,INFINITE);
+        auto it=g_tasks.find(w.taskId); bool stale=(it==g_tasks.end() || it->second.generation!=w.generation);
+        ReleaseMutex(g_qMutex);
+        if(stale) return false;
+    }
+    postState(h,w.taskId,XS_ACTIVE,w.generation);
     std::string dest=w.b;                       // remote path actually used
+    std::string expectedMtimeToken;
+    if(w.taskId>0){
+        WaitForSingleObject(g_qMutex,INFINITE);
+        auto it=g_tasks.find(w.taskId);
+        if(it!=g_tasks.end()) expectedMtimeToken=it->second.remoteMtimeToken;
+        ReleaseMutex(g_qMutex);
+    }
     dbgLine("runUpload","task="+std::to_string(w.taskId)+" local="+w.a+" dest="+dest+" name="+w.c);
     bool skip=false;
     std::string rdir=dest; size_t rsl=rdir.find_last_of('/');
@@ -2106,35 +2475,95 @@ static bool runUpload(HWND h,const Work& w,Ftp* ftp){
     bool remoteExists=false;
     unsigned long long remoteSize=0;
     if(g_useSftp){
-        std::vector<FileInfo> lst;
-        if(sftpList(h,rparent.empty()?"/":rparent,lst))
-            for(auto& f:lst) if(f.name==rbase){ remoteExists=true; remoteSize=f.size; break; }
+        LIBSSH2_SFTP_ATTRIBUTES a{};
+        if(sftpStat(dest,a)){ remoteExists=true; remoteSize=a.filesize; }
+    } else if(g_useWebdav){
+        unsigned long long sz=0;
+        int exists=g_webdav.stat(dest,sz);
+        if(exists<0){ postLog(h,"WebDAV: cannot verify destination; transfer aborted",LOG_ERROR); setTaskReason(w.taskId,L(S_R_FAILED),w.generation); postState(h,w.taskId,XS_ERROR,w.generation); return false; }
+        if(exists>0){ remoteExists=true; remoteSize=sz; }
     } else if(ftp){
-        remoteExists = ftp->remoteSize(dest)>=0;
+        long long rs=ftp->remoteSize(dest);
+        if(rs>=0){
+            remoteExists=true; remoteSize=(unsigned long long)rs;
+            expectedMtimeToken=ftp->remoteMtime(dest);
+            if(w.taskId>0){
+                WaitForSingleObject(g_qMutex,INFINITE);
+                auto it=g_tasks.find(w.taskId);
+                if(it!=g_tasks.end()) it->second.remoteMtimeToken=expectedMtimeToken;
+                ReleaseMutex(g_qMutex);
+            }
+        }
     }
-    if(remoteExists && (g_overwritePolicy==3 || g_cflApplyAll==3)){
-        dest = rparent + genUniqueNameChecked(rbase,true,rparent);
-        postLog(h,"Renamed (auto): "+w.c+" -> "+dest);
-    } else if(remoteExists && (g_overwritePolicy==2 || g_cflApplyAll==2)){
-        postLog(h,"Skipped (exists): "+w.c); skip=true;
-    } else if(remoteExists && (g_overwritePolicy!=1 && g_cflApplyAll!=1)){
+    int existMode=XFER_EXIST_DEFAULT;
+    if(remoteExists && (g_overwritePolicy==3 || g_cflApplyAll==3)) existMode=XFER_EXIST_RENAME;
+    else if(remoteExists && (g_overwritePolicy==2 || g_cflApplyAll==2)) existMode=XFER_EXIST_SKIP;
+    else if(remoteExists && g_cflApplyAll==1) existMode=XFER_EXIST_OVERWRITE;
+    else if(remoteExists && g_cflApplyAll==2) existMode=XFER_EXIST_SKIP;
+    else if(remoteExists && g_cflApplyAll==3) existMode=XFER_EXIST_RENAME;
+    else if(remoteExists && g_cflApplyAll==4) existMode=XFER_EXIST_RESUME;
+    else if(remoteExists && g_overwritePolicy==1) existMode=XFER_EXIST_OVERWRITE;
+    else if(remoteExists){
         CflAns ans; askConflict(h,w.c,w.a,dest,true,ans);
-        if(ans.act==RA_SKIP) skip=true;
+        if(ans.act==RA_SKIP){ skip=true; existMode=XFER_EXIST_SKIP; }
+        else if(ans.act==RA_RESUME) existMode=XFER_EXIST_RESUME;
+        else if(ans.act==RA_OVERWRITE) existMode=XFER_EXIST_OVERWRITE;
         else if(ans.act==RA_RENAME){
             std::string dir=dest; size_t sl=dir.find_last_of('/');
             dir=(sl==std::string::npos)?std::string():dir.substr(0,sl+1);
-            dest=dir+ans.newName;
+            if(!ans.newName.empty() && ans.newName.find_first_of("/\\")==std::string::npos &&
+               ans.newName!="." && ans.newName!=".."){
+                dest=dir+ans.newName; existMode=XFER_EXIST_OVERWRITE;
+            } else existMode=XFER_EXIST_RENAME;
+            remoteSize=0;
         }
     }
+    if(existMode==XFER_EXIST_RENAME && !skip){
+        dest = rparent + genUniqueNameChecked(rbase,true,rparent);
+        remoteSize=0;
+        postLog(h,"Renamed (auto): "+w.c+" -> "+dest);
+    }
+    if(existMode==XFER_EXIST_OVERWRITE) remoteSize=0;
+    if(existMode==XFER_EXIST_SKIP) skip=true;
     bool ok=false;
-    if(!skip) ok = g_useSftp ? sftpPut(h,w.a,dest,w.c,w.taskId,remoteSize)
-               : (g_useWebdav ? webdavPut(h,w.a,dest,w.c,w.taskId,remoteSize)
-               : ftp->stor(h,w.a,dest,w.c,w.taskId));
-    postState(h,w.taskId, ok?XS_DONE:XS_ERROR);
-    return ok;
+    g_xferErr.clear();
+    if(!skip) ok = g_useSftp ? sftpPut(h,w.a,dest,w.c,w.taskId,remoteSize,existMode)
+               : (g_useWebdav ? webdavPut(h,w.a,dest,w.c,w.taskId,remoteSize,existMode)
+               : ftp->stor(h,w.a,dest,w.c,w.taskId,remoteSize,existMode,expectedMtimeToken));
+    if(w.taskId>0){
+        WaitForSingleObject(g_qMutex,INFINITE);
+        auto it=g_tasks.find(w.taskId);
+        if(it!=g_tasks.end()){
+            it->second.remote=dest;
+            if(!skip) it->second.done=ok?it->second.total:it->second.done;
+        }
+        ReleaseMutex(g_qMutex);
+    }
+    if(!ok && !skip){
+        std::string why=g_xferErr.empty()?std::string(L(S_R_FAILED)):g_xferErr;
+        dbgLine("XFER-FAIL","upload task="+std::to_string(w.taskId)+" why="+why);
+        setTaskReason(w.taskId,why,w.generation);
+    }
+    postState(h,w.taskId, skip?XS_DONE:(ok?XS_DONE:XS_ERROR),w.generation);
+    return ok||skip;
 }
 static bool runDownload(HWND h,const Work& w,Ftp* ftp){
-    postState(h,w.taskId,XS_ACTIVE);
+    if(w.generation>0 && w.taskId>0){
+        WaitForSingleObject(g_qMutex,INFINITE);
+        auto it=g_tasks.find(w.taskId); bool stale=(it==g_tasks.end() || it->second.generation!=w.generation);
+        ReleaseMutex(g_qMutex);
+        if(stale) return false;
+    }
+    // TEMP TEST HOOK: fail one child so the directory ends in ERROR and the
+    // real retry path can be exercised.
+    if(g_testDirRetry && g_testDirRetryRound==0 &&
+       InterlockedCompareExchange(&g_testDirRetryInject,0,0)>0){
+        InterlockedDecrement(&g_testDirRetryInject);
+        postLog(h,"[TEST] injected download failure (retry scenario)",LOG_ERROR);
+        postState(h,w.taskId,XS_ERROR,w.generation);
+        return false;
+    }
+    postState(h,w.taskId,XS_ACTIVE,w.generation);
     dbgLine("WC_DOWNLOAD","enter remote="+w.a+" local="+w.b+" name="+w.c+" overwritePolicy="+std::to_string(g_overwritePolicy));
     std::string dest=w.b;                       // local path actually used
     // G-07: a per-task download-folder override wins over the queue-time path.
@@ -2152,32 +2581,62 @@ static bool runDownload(HWND h,const Work& w,Ftp* ftp){
         }
     }
     bool skip=false;
+    int existMode=XFER_EXIST_DEFAULT;
     DWORD ea=GetFileAttributesW(utf8ToWide(dest).c_str());
     bool lex=(ea!=INVALID_FILE_ATTRIBUTES)&&!(ea&FILE_ATTRIBUTE_DIRECTORY);
     if(lex){
-        if(g_overwritePolicy==3 || g_cflApplyAll==3){
+        if(g_overwritePolicy==3 || g_cflApplyAll==3) existMode=XFER_EXIST_RENAME;
+        else if(g_overwritePolicy==2 || g_cflApplyAll==2) existMode=XFER_EXIST_SKIP;
+        else if(g_cflApplyAll==1 || g_overwritePolicy==1) existMode=XFER_EXIST_OVERWRITE;
+        else if(g_cflApplyAll==2) existMode=XFER_EXIST_SKIP;
+        else if(g_cflApplyAll==3) existMode=XFER_EXIST_RENAME;
+        else if(g_cflApplyAll==4) existMode=XFER_EXIST_RESUME;
+        else {
+            CflAns ans; askConflict(h,w.c,dest,w.a,false,ans);
+            if(ans.act==RA_SKIP){ skip=true; existMode=XFER_EXIST_SKIP; }
+            else if(ans.act==RA_RESUME) existMode=XFER_EXIST_RESUME;
+            else if(ans.act==RA_OVERWRITE) existMode=XFER_EXIST_OVERWRITE;
+            else if(ans.act==RA_RENAME){
+                std::string dir=dest; size_t sl=dir.find_last_of("\\/");
+                dir=(sl==std::string::npos)?std::string():dir.substr(0,sl+1);
+                if(!ans.newName.empty() && ans.newName.find_first_of("/\\")==std::string::npos &&
+                   ans.newName!="." && ans.newName!=".."){
+                    dest=dir+ans.newName; existMode=XFER_EXIST_OVERWRITE;
+                } else existMode=XFER_EXIST_RENAME;
+            }
+        }
+        if(existMode==XFER_EXIST_RENAME && !skip){
             std::string dir=dest; size_t sl=dir.find_last_of("\\/");
             dir=(sl==std::string::npos)?std::string():dir.substr(0,sl+1);
             dest=dir+genUniqueNameChecked(w.c,false,dir);
             postLog(h,"Renamed (auto): "+w.c+" -> "+dest);
-        } else if(g_overwritePolicy==2 || g_cflApplyAll==2){
-            postLog(h,"Skipped (exists): "+w.c); skip=true;
-        } else if(g_overwritePolicy!=1 && g_cflApplyAll!=1){
-            CflAns ans; askConflict(h,w.c,dest,w.a,false,ans);
-            if(ans.act==RA_SKIP) skip=true;
-            else if(ans.act==RA_RENAME){
-                std::string dir=dest; size_t sl=dir.find_last_of("\\/");
-                dir=(sl==std::string::npos)?std::string():dir.substr(0,sl+1);
-                dest=dir+ans.newName;
-            }
         }
+        if(existMode==XFER_EXIST_SKIP){ postLog(h,"Skipped (exists): "+w.c); skip=true; }
+    }
+    unsigned long long expectedSize=0, remoteMtime=0;
+    if(w.taskId>0){
+        WaitForSingleObject(g_qMutex,INFINITE);
+        auto it=g_tasks.find(w.taskId);
+        if(it!=g_tasks.end()){ expectedSize=it->second.total; remoteMtime=it->second.remoteMtime; }
+        ReleaseMutex(g_qMutex);
     }
     bool ok=false;
-    if(!skip) ok = g_useSftp ? sftpGet(h,w.a,dest,w.c,w.taskId,0)
-               : (g_useWebdav ? webdavGet(h,w.a,dest,w.c,w.taskId,0)
-               : ftp->retr(h,w.a,dest,w.c,w.taskId));
-    postState(h,w.taskId, ok?XS_DONE:XS_ERROR);
-    return ok;
+    g_xferErr.clear();
+    if(!skip) ok = g_useSftp ? sftpGet(h,w.a,dest,w.c,w.taskId,expectedSize,existMode)
+               : (g_useWebdav ? webdavGet(h,w.a,dest,w.c,w.taskId,expectedSize,existMode)
+               : ftp->retr(h,w.a,dest,w.c,w.taskId,expectedSize,existMode,remoteMtime));
+    if(w.taskId>0){
+        WaitForSingleObject(g_qMutex,INFINITE);
+        auto it=g_tasks.find(w.taskId); if(it!=g_tasks.end()) it->second.local=dest;
+        ReleaseMutex(g_qMutex);
+    }
+    if(!ok && !skip){
+        std::string why=g_xferErr.empty()?std::string(L(S_R_FAILED)):g_xferErr;
+        dbgLine("XFER-FAIL","download task="+std::to_string(w.taskId)+" local="+dest+" why="+why);
+        setTaskReason(w.taskId,why,w.generation);
+    }
+    postState(h,w.taskId, skip?XS_DONE:(ok?XS_DONE:XS_ERROR),w.generation);
+    return ok||skip;
 }
 
 // ---- T-04 传输线程池实现 ----------------------------------------------------
@@ -2185,24 +2644,38 @@ static bool runDownload(HWND h,const Work& w,Ftp* ftp){
 // snapshot taken when the main session connected. SFTP uses the shared per-tab
 // in-process libssh2 session (serialised per tab by sftp.inc), so no per-file
 // connection is created there; each tab owns its own session and lock.
-static Ftp* xferGetConn(int slot,HWND h){
-    EnterCriticalSection(&g_xferCs);
-    if(g_xferConnUp[slot] && g_xferFtp[slot].connected){
-        LeaveCriticalSection(&g_xferCs);
-        return &g_xferFtp[slot];
-    }
+static Ftp* xferGetConn(int slot,HWND h,unsigned long long wantGeneration){
     Ftp& f=g_xferFtp[slot];
-    LeaveCriticalSection(&g_xferCs);
-    if(!f.connected && !g_useSftp){
-        // S-09: connect with THIS tab's credentials (not a global snapshot that a
-        // concurrent tab connect would have overwritten). The transfer thread has
-        // g_workerTab bound to job.w.tabIdx, so curCtx() resolves correctly.
-        const TabCtx& tc=curCtx();
-        f.connected = f.connect_(h,tc.host,tc.port,tc.user,tc.pass);
-        if(f.connected){ EnterCriticalSection(&g_xferCs); g_xferConnUp[slot]=true; LeaveCriticalSection(&g_xferCs); }
-        else dbgLine("xferGetConn","slot connect failed");
+    EnterCriticalSection(&g_xferCs);
+    unsigned long long haveGeneration=slot<(int)g_xferConnGeneration.size()?g_xferConnGeneration[slot]:0;
+    bool reusable=g_xferConnUp[slot] && f.connected && g_xferTabId[slot]==g_workerTabId &&
+                  (!wantGeneration || haveGeneration==wantGeneration);
+    if(reusable){
+        LeaveCriticalSection(&g_xferCs);
+        return &f;
     }
-    return &g_xferFtp[slot];
+    // The calling slot is idle by construction. Closing outside the lock is
+    // still safe because no other thread uses this Ftp object.
+    bool wasConnected=f.connected;
+    g_xferConnUp[slot]=false;
+    LeaveCriticalSection(&g_xferCs);
+    if(wasConnected) f.quit();
+    const TabCtx& tc=curCtx();
+    if(!g_exiting && !tc.useSftp && !tc.useWebdav){
+        f.connected=f.connect_(h,tc.host,tc.port,tc.user,tc.pass);
+        EnterCriticalSection(&g_xferCs);
+        if(f.connected){
+            g_xferConnUp[slot]=true;
+            g_xferTabId[slot]=g_workerTabId;
+            g_xferConnGeneration[slot]=tc.connGeneration;
+        } else {
+            g_xferTabId[slot]=0;
+            g_xferConnGeneration[slot]=0;
+        }
+        LeaveCriticalSection(&g_xferCs);
+        if(!f.connected) dbgLine("xferGetConn","slot connect failed");
+    }
+    return &f;
 }
 // One long-lived transfer worker per slot. Blocks on its wake event until a job
 // is dispatched, executes the file transfer with its own connection, then
@@ -2218,13 +2691,25 @@ static DWORD WINAPI xferThreadMain(LPVOID p){
         LeaveCriticalSection(&g_xferCs);
         if(job.w.cmd==WC_QUIT) break;
         if(job.w.cmd==WC_UPLOAD || job.w.cmd==WC_DOWNLOAD){
-            g_workerTab=job.w.tabIdx;   // S-09: run this transfer against its tab's context
+            if(!tabBusyEnter(job.w.tabId)){
+                WaitForSingleObject(g_qMutex,INFINITE);
+                auto it=g_tasks.find(job.w.taskId);
+                if(it!=g_tasks.end()){ it->second.state=XS_ERROR; it->second.reason=L(S_R_NOTCONN); }
+                ReleaseMutex(g_qMutex);
+                postState(job.h,job.w.taskId,XS_ERROR,job.w.generation);
+            } else if(workConnStale(job.w)){
+                postLog(job.h,"Session reconnected; stale queued transfer was not sent",LOG_ERROR);
+                setTaskReason(job.w.taskId,L(S_R_STALE),job.w.generation);
+                postState(job.h,job.w.taskId,XS_ERROR,job.w.generation);
+                tabBusyLeave(job.w.tabId);
+            } else {
             InterlockedIncrement(&g_xferActive);
-            Ftp* ftp=g_useSftp ? nullptr : xferGetConn(slot,job.h);
+            Ftp* ftp=(g_useSftp || g_useWebdav) ? nullptr : xferGetConn(slot,job.h,job.w.connGeneration);
             if(job.w.cmd==WC_UPLOAD) runUpload(job.h,job.w,ftp);
             else                     runDownload(job.h,job.w,ftp);
             InterlockedDecrement(&g_xferActive);
-            g_workerTab=-1;   // S-09: release the tab binding for this transfer
+            tabBusyLeave(job.w.tabId);
+            }
         }
         EnterCriticalSection(&g_xferCs);
         g_xferSlotBusy[slot]=false;
@@ -2258,7 +2743,8 @@ static void xferPoolInit(int n){
     if(n<1) n=1;
     EnterCriticalSection(&g_xferCs);
     if(!g_xferThreads.empty()){ LeaveCriticalSection(&g_xferCs); return; }
-    g_xferFtp.resize(n); g_xferConnUp.assign(n,false);
+    g_xferFtp.resize(n); g_xferConnUp.assign(n,false); g_xferTabId.assign(n,0);
+    g_xferConnGeneration.assign(n,0);
     g_xferWake.resize(n); g_xferSlotJob.resize(n); g_xferSlotBusy.assign(n,false);
     for(int i=0;i<n;++i){
         g_xferWake[i]=CreateEventA(nullptr,FALSE,FALSE,nullptr);
@@ -2294,6 +2780,7 @@ static void xferPoolShutdown(){
         if(WaitForSingleObject(g_xferThreads[i],5000)!=WAIT_OBJECT_0){ allExited=false; break; }
     }
     if(!allExited){
+        g_abnormalThreadExit=true;
         dbgLine("xferPoolShutdown","worker still running at exit: leaking pool to avoid UAF");
         return;
     }
@@ -2303,7 +2790,8 @@ static void xferPoolShutdown(){
     }
     g_xferThreads.clear(); g_xferWake.clear();
     for(size_t i=0;i<g_xferFtp.size();++i) if(g_xferFtp[i].connected) g_xferFtp[i].quit();
-    g_xferFtp.clear(); g_xferConnUp.clear(); g_xferSlotBusy.clear();
+    g_xferFtp.clear(); g_xferConnUp.clear(); g_xferSlotBusy.clear(); g_xferTabId.clear();
+    g_xferConnGeneration.clear();
     if(g_xferSemaphore){ CloseHandle(g_xferSemaphore); g_xferSemaphore=nullptr; }
 }
 
@@ -2311,40 +2799,133 @@ static void xferPoolShutdown(){
 // If --upload was given, enqueue the file for upload and remember its
 // task id so WM_APP_QSTATE can close the app (--exit) when it finishes.
 // F-08: -upload-files:<f1>|<f2>|... enqueues every file in order.
+// M-: queueAdd() updates the queue ListView (a UI-thread object). The worker
+// used to call it directly from WC_CONNECT; marshal the operation to the UI.
+static void i12MaybeAutoUploadAsync(HWND h,int port){
+    auto* p=new int(port);
+    if(!PostMessage(h,WM_APP_AUTOUPLOAD,0,(LPARAM)p)) delete p;
+}
 static void i12MaybeAutoUpload(HWND h,int port){
+    if(getenv("CRAFTFTP_TEST_DIRRETRY")!=nullptr){ testDirRetryStart(h,port); return; } // TEMP TEST HOOK
     if(g_autorunUploadTaskId) return;
     // Batch upload (F-08 Shell menu): enqueue all files, remember the last id.
     if(!g_autorunUploadFiles.empty()){
-        int lastTid=0;
+        g_autorunTaskIds.clear();
+        // Enable batch accounting before the first enqueue: a very fast local
+        // FTP server may post completion while this loop is still running.
+        g_autorunUploadTaskId=-1;
         for(auto&local:g_autorunUploadFiles){
             std::string rname;
             size_t slash=local.find_last_of("/\\");
             rname=(slash==std::string::npos?local:local.substr(slash+1));
             unsigned long long size=0;
             WIN32_FILE_ATTRIBUTE_DATA fad;
-            if(GetFileAttributesExA(local.c_str(),GetFileExInfoStandard,&fad))
+            if(GetFileAttributesExW(utf8ToWide(local).c_str(),GetFileExInfoStandard,&fad))
                 size=((unsigned long long)fad.nFileSizeHigh<<32)|fad.nFileSizeLow;
+            else { g_exitCode=2; logLine("Upload file not found: "+local,LOG_ERROR); }
             int tid=queueAdd(h,XD_UP,rname,local,rname,size);
-            lastTid=tid;
+            g_autorunTaskIds.push_back(tid);
             enqueue(WC_UPLOAD,local,rname,rname,port,tid);
         }
-        g_autorunUploadTaskId=lastTid;
-        g_autorunUploadTotal=(int)g_autorunUploadFiles.size();
-        g_autorunUploadDone=g_autorunUploadTotal;
+        g_autorunUploadTotal=(int)g_autorunTaskIds.size();
+        g_autorunUploadDone=0;
+        if(g_autorunTaskIds.empty() && g_autorunExit){
+            g_autorunUploadTaskId=0;
+            PostMessage(h,WM_CLOSE,0,0);
+        }
         return;
     }
-    if(g_autorunUploadLocal.empty()) return;
+    if(g_autorunUploadLocal.empty()){
+        if(g_autorunExit && g_autorunUploadFiles.empty() && g_autorunConnectHandled){
+            g_exitCode=2;
+            PostMessage(h,WM_CLOSE,0,0);
+        }
+        return;
+    }
     std::string local=g_autorunUploadLocal;
     size_t slash=local.find_last_of("/\\");
     std::string rname=g_autorunUploadRemote.empty()?
         (slash==std::string::npos?local:local.substr(slash+1)) : g_autorunUploadRemote;
     unsigned long long size=0;
     WIN32_FILE_ATTRIBUTE_DATA fad;
-    if(GetFileAttributesExA(local.c_str(),GetFileExInfoStandard,&fad))
+    if(GetFileAttributesExW(utf8ToWide(local).c_str(),GetFileExInfoStandard,&fad))
         size=((unsigned long long)fad.nFileSizeHigh<<32)|fad.nFileSizeLow;
+    else { g_exitCode=2; logLine("Upload file not found: "+local,LOG_ERROR); }
     int tid=queueAdd(h,XD_UP,rname,local,rname,size);
     g_autorunUploadTaskId=tid;
     enqueue(WC_UPLOAD,local,rname,rname,port,tid);
+}
+
+// ---- TEMP TEST HOOK: dir-download retry regression (see the block above) ----
+static std::string testDirRetryEnv(const char* name){
+    char buf[1024]={0};
+    DWORD n=GetEnvironmentVariableA(name,buf,sizeof(buf));
+    return (n>0 && n<sizeof(buf)) ? std::string(buf) : std::string();
+}
+static void testDirRetryStart(HWND h,int port){
+    if(g_testDirRetryTaskId>0) return;          // already started
+    std::string rdir=testDirRetryEnv("CRAFTFTP_TEST_RDIR");
+    std::string ldir=testDirRetryEnv("CRAFTFTP_TEST_LDIR");
+    if(rdir.empty()||ldir.empty()){
+        logLine("[TEST] CRAFTFTP_TEST_RDIR / CRAFTFTP_TEST_LDIR not set",LOG_ERROR);
+        g_exitCode=2; PostMessage(h,WM_CLOSE,0,0); return;
+    }
+    while(rdir.size()>1 && rdir.back()=='/') rdir.pop_back();
+    // Answer conflicts automatically so the retry pass cannot block on a modal.
+    g_overwritePolicy=1;
+    g_testDirRetry=true;
+    g_testDirRetryRound=0;
+    g_testDirRetryTicks=0;
+    InterlockedExchange(&g_testDirRetryInject,1);
+    g_testDirRetryTaskId=queueAdd(h,XD_DOWN,"retrydir",ldir,rdir,0,0,true);
+    enqueue(WC_DOWNLOAD_DIR,rdir,ldir,"",port,g_testDirRetryTaskId);
+    SetTimer(h,kTestDirRetryTimer,500,nullptr);
+    logLine("[TEST] recursive download "+rdir+" -> "+ldir+" task="+std::to_string(g_testDirRetryTaskId));
+}
+static void testDirRetryTick(HWND h){
+    ++g_testDirRetryTicks;
+    bool active=false;
+    int queuedRows=0, doneChildren=0, dirState=-1, dirPending=-1;
+    WaitForSingleObject(g_qMutex,INFINITE);
+    for(auto& kv:g_tasks){
+        const XferTask& t=kv.second;
+        if(t.state==XS_QUEUED || t.state==XS_ACTIVE) active=true;
+        if(t.state==XS_QUEUED) ++queuedRows;
+        if(t.parentId==g_testDirRetryTaskId && t.state==XS_DONE) ++doneChildren;
+    }
+    auto it=g_tasks.find(g_testDirRetryTaskId);
+    if(it!=g_tasks.end()){ dirState=(int)it->second.state; dirPending=it->second.pendingChildren; }
+    ReleaseMutex(g_qMutex);
+    if(g_testDirRetryTicks>80){
+        logLine("[TEST] FAIL: timeout dirState="+std::to_string(dirState)+
+                " queuedRows="+std::to_string(queuedRows)+
+                " pendingChildren="+std::to_string(dirPending)+
+                " doneChildren="+std::to_string(doneChildren),LOG_ERROR);
+        g_exitCode=2; KillTimer(h,kTestDirRetryTimer); PostMessage(h,WM_CLOSE,0,0); return;
+    }
+    if(active) return;
+    if(g_testDirRetryRound==0){
+        if(dirState!=(int)XS_ERROR){
+            logLine("[TEST] FAIL: first attempt should end in ERROR, got state "+std::to_string(dirState),LOG_ERROR);
+            g_exitCode=2; KillTimer(h,kTestDirRetryTimer); PostMessage(h,WM_CLOSE,0,0); return;
+        }
+        logLine("[TEST] round 0: directory failed as injected, calling retryFailedTasks()");
+        g_testDirRetryRound=1; g_testDirRetryTicks=0;
+        retryFailedTasks(h);
+        return;
+    }
+    if(dirState==(int)XS_DONE && queuedRows==0 && dirPending==0){
+        logLine("[TEST] PASS: retried directory DONE, transferred children="+std::to_string(doneChildren));
+        g_exitCode=0;
+    } else {
+        logLine("[TEST] FAIL: after retry dirState="+std::to_string(dirState)+
+                " queuedRows="+std::to_string(queuedRows)+
+                " pendingChildren="+std::to_string(dirPending)+
+                " doneChildren="+std::to_string(doneChildren),LOG_ERROR);
+        g_exitCode=2;
+    }
+    KillTimer(h,kTestDirRetryTimer);
+    PostMessage(h,WM_CLOSE,0,0);
 }
 
 // SFTP regression: scripted directory-op + remote-exec hook. Called after a
@@ -2430,13 +3011,13 @@ static void i12MaybeAutoFxp(HWND h){
     std::string user=getenv("CRAFTFTP_FXP_USER")?getenv("CRAFTFTP_FXP_USER"):"test";
     std::string pass=getenv("CRAFTFTP_FXP_PASS")?getenv("CRAFTFTP_FXP_PASS"):"test";
     ensureTab(0); ensureTab(1);
-    TabCtx& s=g_tabs[0]; TabCtx& d=g_tabs[1];
+    TabCtx& s=*g_tabs[0]; TabCtx& d=*g_tabs[1];
     s.host=host; s.port=port; s.user=user; s.pass=pass; s.proto="FTP";
     d.host=host; d.port=port; d.user=user; d.pass=pass; d.proto="FTP";
     // queue a synthetic upload-direction row so the user sees the transfer
     int tid=queueAdd(h,XD_UP,fxBaseName(g_autorunFxpDst),g_autorunFxpDst,g_autorunFxpDst,0);
     g_autorunUploadTaskId=tid;
-    enqueueFxp(g_autorunFxpSrc, g_autorunFxpDst, fxBaseName(g_autorunFxpDst), 0, 1, tid);
+    enqueueFxp(g_autorunFxpSrc, g_autorunFxpDst, fxBaseName(g_autorunFxpDst), s.id, d.id, tid);
     logLine("T-12: enqueued FXP "+g_autorunFxpSrc+" -> "+g_autorunFxpDst);
 }
 
@@ -2449,25 +3030,39 @@ static DWORD WINAPI workerThread(LPVOID){
         WaitForSingleObject(g_qMutex,INFINITE);
         if(!g_q.empty()){ w=g_q.front(); g_q.erase(g_q.begin()); have=true; }
         else InterlockedExchange(&g_busy,0);
+        bool tabMissing=false;
         if(have){
-            // S-09: bind this op to its tab. Under the mutex so it cannot race with
-            // tabClose (same mutex). The macros resolve to g_workerTab on this
-            // thread, so no g_activeTab / pointer mutation is needed here.
-            g_workerTab=w.tabIdx;
-            if(w.tabIdx<0 || w.tabIdx>=(int)g_tabs.size()){
-                ReleaseMutex(g_qMutex);
-                PostMessage(h,WM_APP_DONE,0,0);
-                g_workerTab=-1;
-                continue;
-            }
+            // Bind by stable ID under the same mutex used by tabClose. Once the
+            // busy reference is taken, the TabCtx cannot be erased while in use.
+            if(!tabBusyEnter(w.tabId)) tabMissing=true;
         }
         ReleaseMutex(g_qMutex);
-        if(!have){ SuspendThread(GetCurrentThread()); continue; }
+        if(have && tabMissing){
+            if(w.taskId>0){
+                WaitForSingleObject(g_qMutex,INFINITE);
+                auto it=g_tasks.find(w.taskId);
+                if(it!=g_tasks.end() && it->second.state!=XS_DONE && it->second.state!=XS_ERROR){
+                    it->second.state=XS_ERROR;
+                    it->second.reason=L(S_R_NOTCONN);
+                }
+                ReleaseMutex(g_qMutex);
+                postState(h,w.taskId,XS_ERROR,w.generation);
+            }
+            postLog(h,"Session closed before queued operation started",LOG_WARN);
+            PostMessage(h,WM_APP_DONE,0,0);
+            g_workerTabId=0; g_workerTab=-1; g_workerCtx=nullptr;
+            continue;
+        }
+        // H-09: use an auto-reset event instead of SuspendThread/ResumeThread.
+        // The old ResumeThread could land in the window between the empty-queue
+        // check (under the mutex) and SuspendThread (outside it) and was lost,
+        // leaving a queued job parked until the next enqueue.
+        if(!have){ WaitForSingleObject(g_qWake,INFINITE); continue; }
         // macdonald-05: if the queue is paused, block until resumed.
         while(g_queuePaused && running){ WaitForSingleObject(g_resumeEvent,200); }
         InterlockedExchange(&g_busy,1);
         { FILE* f=diagOpen("craftFtp_debug.log","a");
-          if(f){ fprintf(f,"[worker] cmd=%d tab=%d tabs=%zu\n", (int)w.cmd, w.tabIdx, g_tabs.size()); fclose(f); } }
+          if(f){ fprintf(f,"[worker] cmd=%d tab=%llu tabs=%zu\n", (int)w.cmd, w.tabId, g_tabs.size()); fclose(f); } }
         switch(w.cmd){
             case WC_CONNECT:
                 if(g_useSftp) g_sftp.connected=false;
@@ -2489,6 +3084,17 @@ static DWORD WINAPI workerThread(LPVOID){
                     t.socksAddr=g_cfgSocksAddr; t.socksUser=g_cfgSocksUser;
                     t.socksPass=socksPassResolved(); t.socksExclude=g_cfgSocksExclude;
                 }
+                // A tab may reconnect using another protocol; never leave a
+                // stale WebDAV/SFTP selector active for the next connection.
+                curCtx().useSftp=false; curCtx().useWebdav=false;
+                curCtx().connGeneration++;
+                // Do not close a slot here: it may be executing a transfer.
+                // xferGetConn() compares the epoch and safely reconnects only
+                // after that slot has finished its previous job.
+                EnterCriticalSection(&g_xferCs);
+                for(size_t si=0;si<g_xferTabId.size();++si)
+                    if(g_xferTabId[si]==w.tabId) g_xferConnUp[si]=false;
+                LeaveCriticalSection(&g_xferCs);
                 // T-01: FTP/FTPS/FTPES all go through the TLS-aware engine; only
                 // SFTP takes the SSH path.
                 if(g_proto=="SFTP"){
@@ -2501,12 +3107,12 @@ static DWORD WINAPI workerThread(LPVOID){
                     bool ok = sftpTest(h,why);
                     { FILE* f=diagOpen("craftFtp_debug.log","a");
                       if(f){ fprintf(f,"[WC_CONNECT] sftpTest ret=%d why=[%s]\n", (int)ok, why.c_str()); fclose(f); } }
-                    if(ok){ g_useSftp=true; g_sftp.connected=true;
+                    if(ok){ g_autorunConnectHandled=true; g_useSftp=true; g_sftp.connected=true;
                         xferPoolInit(g_maxConcurrent);
                         postLog(h,"SFTP logged in as "+w.b); enqueue(WC_LIST_REMOTE);
-                        i12MaybeAutoUpload(h,w.port);
+                        i12MaybeAutoUploadAsync(h,w.port);
                         sftpopRun(h); }
-                    else { postLog(h,"SFTP connect failed: "+why,LOG_ERROR); g_useSftp=false; PostMessage(h,WM_APP_DONE,0,0); }
+                    else { postLog(h,"SFTP connect failed: "+why,LOG_ERROR); postConnFail(h,w.a+": "+why); g_useSftp=false; if(g_autorunExit && !g_autorunSite.host.empty()) PostMessage(h,WM_APP_AUTOFAIL,0,0); PostMessage(h,WM_APP_DONE,0,0); }
                 } else if(g_proto=="WEBDAV"||g_proto=="WEBDAVS"){
                     // G-13: WebDAV over HTTP(S). basePath defaults to "/".
                     g_useSftp=false;
@@ -2516,51 +3122,76 @@ static DWORD WINAPI workerThread(LPVOID){
                     if(g_webdav.connect(w.a, w.port?w.port:80, w.b, w.c, "/", g_proto=="WEBDAVS", why)){
                         std::vector<FileInfo> probe;
                         if(g_webdav.list("/", probe, why)){
-                            g_useWebdav=true; g_webdav.connected=true;
+                            g_autorunConnectHandled=true; g_useWebdav=true; g_webdav.connected=true;
                             xferPoolInit(g_maxConcurrent);
                             postLog(h,"WebDAV logged in as "+w.b);
                             enqueue(WC_LIST_REMOTE);
-                            i12MaybeAutoUpload(h,w.port);
+                            i12MaybeAutoUploadAsync(h,w.port);
                         } else {
                             postLog(h,"WebDAV PROPFIND failed: "+why,LOG_ERROR);
-                            g_webdav.close(); PostMessage(h,WM_APP_DONE,0,0);
+                            postConnFail(h,w.a+": "+why);
+                            g_webdav.close(); if(g_autorunExit && !g_autorunSite.host.empty()) PostMessage(h,WM_APP_AUTOFAIL,0,0); PostMessage(h,WM_APP_DONE,0,0);
                         }
                     } else {
                         postLog(h,"WebDAV connect failed: "+why,LOG_ERROR);
-                        PostMessage(h,WM_APP_DONE,0,0);
+                        postConnFail(h,w.a+": "+why);
+                        if(g_autorunExit && !g_autorunSite.host.empty()) PostMessage(h,WM_APP_AUTOFAIL,0,0); PostMessage(h,WM_APP_DONE,0,0);
                     }
                 } else {
                     g_useSftp=false;
                     if(g_ftp.connect_(h,w.a,w.port,w.b,w.c)){
+                        g_autorunConnectHandled=true;
                         xferPoolInit(g_maxConcurrent);
                         enqueue(WC_LIST_REMOTE);
-                        i12MaybeAutoUpload(h,w.port);
+                        i12MaybeAutoUploadAsync(h,w.port);
                     }
-                    else PostMessage(h,WM_APP_DONE,0,0);
+                    else { postConnFail(h,w.a+": FTP connect failed (see log for the server reply)"); if(g_autorunExit && !g_autorunSite.host.empty()) PostMessage(h,WM_APP_AUTOFAIL,0,0); PostMessage(h,WM_APP_DONE,0,0); }
                 }
                 break;
-            case WC_LIST_REMOTE:
+            case WC_LIST_REMOTE: {
                 dbgLine("WC_LIST_REMOTE",std::string("dir=")+g_remoteDir);
-                if(g_useSftp){ std::vector<FileInfo> lst; if(sftpList(h,g_remoteDir,lst)){ g_remoteList=lst; dbgLine("WC_LIST_REMOTE","sftp got "+std::to_string(lst.size())+" items"); PostMessage(h,WM_APP_LISTING,(WPARAM)((w.tabIdx<<1)|1),0);} else dbgLine("WC_LIST_REMOTE","sftp list FAILED"); }
-                else if(g_useWebdav){ std::vector<FileInfo> lst; if(webdavList(h,g_remoteDir,lst)){ g_remoteList=lst; dbgLine("WC_LIST_REMOTE","webdav got "+std::to_string(lst.size())+" items"); PostMessage(h,WM_APP_LISTING,(WPARAM)((w.tabIdx<<1)|1),0);} else dbgLine("WC_LIST_REMOTE","webdav list FAILED"); }
-                else if(g_ftp.connected){ std::vector<FileInfo> lst; if(g_ftp.list(h,g_remoteDir,lst)){ g_remoteList=lst; dbgLine("WC_LIST_REMOTE","got "+std::to_string(lst.size())+" items"); PostMessage(h,WM_APP_LISTING,(WPARAM)((w.tabIdx<<1)|1),0);} else dbgLine("WC_LIST_REMOTE","list FAILED"); }
-                break;
-            case WC_LIST_LOCAL:
-                listLocal(g_localDir,g_localList); PostMessage(h,WM_APP_LISTING,(WPARAM)((w.tabIdx<<1)|0),0);
-                break;
+                // H-08: hand the result to the UI thread. Assigning g_remoteList
+                // here raced with the UI thread sorting/traversing the same vector.
+                auto postRemote=[&](std::vector<FileInfo>& lst,const char* tag){
+                    dbgLine("WC_LIST_REMOTE",std::string(tag)+" got "+std::to_string(lst.size())+" items");
+                    auto* p=new std::vector<FileInfo>(std::move(lst));
+                    if(!PostMessage(h,WM_APP_LISTING,(WPARAM)w.tabId<<1|1,(LPARAM)p)) delete p;
+                };
+                if(g_useSftp){ std::vector<FileInfo> lst; if(sftpList(h,g_remoteDir,lst)) postRemote(lst,"sftp"); else dbgLine("WC_LIST_REMOTE","sftp list FAILED"); }
+                else if(g_useWebdav){ std::vector<FileInfo> lst; if(webdavList(h,g_remoteDir,lst)) postRemote(lst,"webdav"); else dbgLine("WC_LIST_REMOTE","webdav list FAILED"); }
+                else if(g_ftp.connected){ std::vector<FileInfo> lst; if(g_ftp.list(h,g_remoteDir,lst)) postRemote(lst,"ftp"); else dbgLine("WC_LIST_REMOTE","list FAILED"); }
+                break; }
+            case WC_LIST_LOCAL: {
+                // H-08: same UI-thread handoff for the local pane.
+                std::vector<FileInfo> lst; listLocal(g_localDir,lst);
+                auto* p=new std::vector<FileInfo>(std::move(lst));
+                if(!PostMessage(h,WM_APP_LISTING,(WPARAM)w.tabId<<1,(LPARAM)p)) delete p;
+                break; }
             case WC_UPLOAD: {
                 // G-07: honour a per-task scheduled start before dispatching.
                 waitTaskSchedule(w.taskId);
+                if(workConnStale(w)){
+                    postLog(h,"Session reconnected; stale queued upload was not sent",LOG_ERROR);
+                    setTaskReason(w.taskId,L(S_R_STALE),w.generation);
+                    postState(h,w.taskId,XS_ERROR,w.generation);
+                } else {
                 // T-04: dispatch to a transfer pool thread when concurrency > 1;
                 // otherwise run inline on the control worker (single connection).
-                if(g_maxConcurrent>1 && dispatchXfer(w)) { PostMessage(h,WM_APP_DONE,0,0); break; }
+                if(g_maxConcurrent>1 && dispatchXfer(w)) break;   // pool thread posts DONE itself
                 runUpload(h,w,&g_ftp);
+                }
                 PostMessage(h,WM_APP_DONE,0,0); break; }
             case WC_DOWNLOAD: {
                 // G-07: honour a per-task scheduled start before dispatching.
                 waitTaskSchedule(w.taskId);
-                if(g_maxConcurrent>1 && dispatchXfer(w)) { PostMessage(h,WM_APP_DONE,0,0); break; }
+                if(workConnStale(w)){
+                    postLog(h,"Session reconnected; stale queued download was not sent",LOG_ERROR);
+                    setTaskReason(w.taskId,L(S_R_STALE),w.generation);
+                    postState(h,w.taskId,XS_ERROR,w.generation);
+                } else {
+                if(g_maxConcurrent>1 && dispatchXfer(w)) break;   // pool thread posts DONE itself
                 runDownload(h,w,&g_ftp);
+                }
                 PostMessage(h,WM_APP_DONE,0,0); break; }
             case WC_MKDIR: if(g_useSftp) sftpMkdir(h,w.a); else if(g_useWebdav) webdavMkdir(h,w.a); else g_ftp.mkd(w.a); PostMessage(h,WM_APP_DONE,0,0); break;
             case WC_DOWNLOAD_DIR: {  // I-07: recursively download a remote directory tree.
@@ -2572,29 +3203,93 @@ static DWORD WINAPI workerThread(LPVOID){
                 // T-14: w.taskId carries the directory parent task id; every file
                 // of this tree hangs off that parent row (indent 1).
                 int parentTask=w.taskId;
+                const int generation=w.generation;
+                bool scanCurrent=true;
+                if(parentTask>0){
+                    WaitForSingleObject(g_qMutex,INFINITE);
+                    auto pt=g_tasks.find(parentTask);
+                    if(pt==g_tasks.end() || (generation && pt->second.generation!=generation)) scanCurrent=false;
+                    ReleaseMutex(g_qMutex);
+                }
                 std::string rdir=w.a, ldir=w.b;
-                CreateDirectoryW(utf8ToWide(ldir).c_str(),nullptr);
+                if(scanCurrent) CreateDirectoryW(utf8ToWide(ldir).c_str(),nullptr);
                 std::vector<FileInfo> lst;
-                bool listed = g_useSftp ? sftpList(h,rdir,lst) : g_ftp.list(h,rdir,lst);
-                if(listed){
+                bool listed = !scanCurrent ? false :
+                              (g_useSftp ? sftpList(h,rdir,lst)
+                              : g_useWebdav ? webdavList(h,rdir,lst)
+                              : g_ftp.list(h,rdir,lst));
+                if(listed && scanCurrent){
                     int nfiles=0;
                     for(size_t k=0;k<lst.size();++k){
                         FileInfo& fi=lst[k];
                         if(fi.name.empty()||fi.name=="."||fi.name=="..") continue;
+                        bool safeName=fi.name.find_first_of("/\\")==std::string::npos &&
+                                      fi.name.find(':')==std::string::npos;
+                        if(!safeName){
+                            postLog(h,"Skipping unsafe remote entry name: "+fi.name,LOG_WARN);
+                            if(parentTask>0){
+                                WaitForSingleObject(g_qMutex,INFINITE);
+                                auto pt=g_tasks.find(parentTask);
+                                if(pt!=g_tasks.end() && (!generation || pt->second.generation==generation)){
+                                    pt->second.aggregateError=true;
+                                    pt->second.reason=L(S_R_UNSAFE);
+                                }
+                                ReleaseMutex(g_qMutex);
+                            }
+                            continue;
+                        }
                         std::string rsub=remoteJoin(rdir,fi.name);
                         std::string lsub=ldir+R"(\)"+fi.name;
                         if(fi.isDir){
-                            enqueue(WC_DOWNLOAD_DIR,rsub,lsub,"",g_port,parentTask);
+                            bool queued=false;
+                            WaitForSingleObject(g_qMutex,INFINITE);
+                            auto pt=g_tasks.find(parentTask);
+                            if(pt!=g_tasks.end() && (!generation || pt->second.generation==generation)){
+                                pt->second.pendingScans++; queued=true;
+                            }
+                            ReleaseMutex(g_qMutex);
+                            if(queued)
+                                enqueue(WC_DOWNLOAD_DIR,rsub,lsub,"",w.port,parentTask,false,w.tabId,generation);
                         } else {
-                            struct DD{ std::string remote,local,name; unsigned long long size; int parentId; };
-                            DD* dd=new DD; dd->remote=rsub; dd->local=lsub; dd->name=fi.name; dd->size=fi.size; dd->parentId=parentTask;
-                            postMsg(h,WM_APP_ADDDL,0,(LPARAM)dd);   // P-10: free on failed post
+                            DownloadAddMsg* dd=new DownloadAddMsg;
+                            dd->remote=rsub; dd->local=lsub; dd->name=fi.name; dd->size=fi.size;
+                            dd->parentId=parentTask; dd->mtime=fi.mtime; dd->generation=generation;
+                            dd->port=w.port; dd->tabId=w.tabId;
+                            if(!postMsg(h,WM_APP_ADDDL,0,(LPARAM)dd)){
+                                WaitForSingleObject(g_qMutex,INFINITE);
+                                auto pt=g_tasks.find(parentTask);
+                                if(pt!=g_tasks.end() && (!generation || pt->second.generation==generation))
+                                    pt->second.aggregateError=true;
+                                ReleaseMutex(g_qMutex);
+                            }
                             ++nfiles;
                         }
                     }
                     postLog(h,"Queued directory download: "+rdir+" ("+std::to_string(nfiles)+" files)");
-                } else {
-                    postLog(h,"Directory download failed to list: "+rdir);
+                } else if(scanCurrent) {
+                    postLog(h,"Directory download failed to list: "+rdir,LOG_ERROR);
+                    if(parentTask>0){
+                        WaitForSingleObject(g_qMutex,INFINITE);
+                        auto pt=g_tasks.find(parentTask);
+                        if(pt!=g_tasks.end() && (!generation || pt->second.generation==generation)){
+                            pt->second.aggregateError=true;
+                            pt->second.reason=L(S_R_LISTFAIL);
+                        }
+                        ReleaseMutex(g_qMutex);
+                    }
+                }
+                // This directory's scan is complete only after all DD posts
+                // above have been queued to the UI. The final marker is ordered
+                // behind them in the same posted-message queue.
+                if(parentTask>0){
+                    DirScanMsg* sm=new DirScanMsg{parentTask,generation,listed&&scanCurrent};
+                    if(!postMsg(h,WM_APP_DIRSCAN,0,(LPARAM)sm)){
+                        WaitForSingleObject(g_qMutex,INFINITE);
+                        auto pt=g_tasks.find(parentTask);
+                        if(pt!=g_tasks.end() && (!generation || pt->second.generation==generation) &&
+                           pt->second.pendingScans>0) pt->second.pendingScans--;
+                        ReleaseMutex(g_qMutex);
+                    }
                 }
                 PostMessage(h,WM_APP_DONE,0,0); break; }
             case WC_DELETE: if(g_useSftp) sftpDelete(h,w.a); else if(g_useWebdav) webdavDelete(h,w.a); else g_ftp.dele(w.a); PostMessage(h,WM_APP_DONE,0,0); break;
@@ -2629,30 +3324,36 @@ static DWORD WINAPI workerThread(LPVOID){
                 // destination session's server over a single FXP data channel;
                 // they never pass through the local disk. Both sessions must be
                 // FTP (plain), same or different servers.
-                int srcTab = w.srcTab, dstTab = w.tabIdx;
-                if(srcTab < 0 || srcTab >= (int)g_tabs.size() ||
-                   dstTab < 0 || dstTab >= (int)g_tabs.size()){
-                    postLog(h, "FXP: invalid source/destination session"); PostMessage(h,WM_APP_DONE,0,0); break;
+                // Hold a busy reference to BOTH stable tab IDs. Copy all session
+                // parameters before connecting; no mutable vector index is used.
+                TabBusyRef srcRef;
+                TabCtx* dc = g_workerCtx;
+                if(!srcRef.acquire(w.srcTabId) || !dc || dc->id!=w.tabId){
+                    postLog(h, "FXP: source/destination session was closed");
+                    postState(h, w.taskId, XS_ERROR); PostMessage(h,WM_APP_DONE,0,0); break;
                 }
-                TabCtx& sc = g_tabs[srcTab];
-                TabCtx& dc = g_tabs[dstTab];
-                if(sc.host.empty() || dc.host.empty()){
+                TabCtx* sc=srcRef.ctx;
+                const std::string sh=sc->host, su=sc->user, sp=sc->pass, sproto=sc->proto;
+                const int sport=sc->port;
+                const std::string dh=dc->host, du=dc->user, dp=dc->pass, dproto=dc->proto;
+                const int dport=dc->port;
+                if(sh.empty() || dh.empty()){
                     postLog(h, "FXP: source/destination session not configured");
                     postState(h, w.taskId, XS_ERROR); PostMessage(h,WM_APP_DONE,0,0); break;
                 }
-                if(sc.proto != "FTP" || dc.proto != "FTP"){
+                if(sproto != "FTP" || dproto != "FTP"){
                     postLog(h, "FXP: only FTP sessions are supported (not SFTP)");
                     postState(h, w.taskId, XS_ERROR); PostMessage(h,WM_APP_DONE,0,0); break;
                 }
                 Ftp src, dst;
                 std::string why;
                 postState(h, w.taskId, XS_ACTIVE);
-                if(!src.connect_(h, sc.host, sc.port, sc.user, sc.pass)){
-                    postLog(h, "FXP: source connect failed (" + sc.host + ")",LOG_ERROR); postState(h, w.taskId, XS_ERROR);
+                if(!src.connect_(h, sh, sport, su, sp)){
+                    postLog(h, "FXP: source connect failed (" + sh + ")",LOG_ERROR); postState(h, w.taskId, XS_ERROR);
                     PostMessage(h,WM_APP_DONE,0,0); break;
                 }
-                if(!dst.connect_(h, dc.host, dc.port, dc.user, dc.pass)){
-                    postLog(h, "FXP: destination connect failed (" + dc.host + ")",LOG_ERROR); src.quit();
+                if(!dst.connect_(h, dh, dport, du, dp)){
+                    postLog(h, "FXP: destination connect failed (" + dh + ")",LOG_ERROR); src.quit();
                     postState(h, w.taskId, XS_ERROR); PostMessage(h,WM_APP_DONE,0,0); break;
                 }
                 bool fok = dst.fxpPut(h, src, w.a, w.b, w.c, w.taskId);
@@ -2665,7 +3366,7 @@ static DWORD WINAPI workerThread(LPVOID){
                 if(!g_useSftp){ postLog(h,"Directory size is only supported over SFTP."); PostMessage(h,WM_APP_DONE,0,0); break; }
                 std::string q=w.a;
                 if(q.empty()||q=="/") q="/.";
-                std::string cmd="du -sk "+q+" 2>/dev/null | head -1";
+                std::string cmd="du -sk "+sftpShellQuote(q)+" 2>/dev/null | head -1";
                 std::string out; bool ran=sftpRun(h,cmd,out);
                 struct DS{std::string path; unsigned long long size; bool ok; std::string msg;};
                 DS* ds=new DS; ds->path=w.a; ds->size=0; ds->ok=false; ds->msg="";
@@ -2715,11 +3416,21 @@ static DWORD WINAPI workerThread(LPVOID){
                 postLog(h,"Recursive search \""+needle+"\" in "+root+" found "+std::to_string(hits.size())+" item(s)");
                 PostMessage(h,WM_APP_DONE,0,0); break;
             }
+            case WC_KEEPALIVE:
+                InterlockedExchange(&g_keepAliveQueued,0);
+                // P0#15: all potential 60s blocking I/O now happens here, off
+                // the UI thread. SFTP skips the tick if a transfer holds the lock.
+                if(g_useSftp) sftpKeepAlive();
+                else if(g_ftp.connected){
+                    g_ftp.sendCmd("NOOP");
+                    g_ftp.readReply();
+                }
+                break;
             case WC_QUIT: running=false; break;
         }
         // S-09: the worker never touched g_activeTab (macros are thread-aware), so
         // no restore is needed. Just release the worker-tab binding.
-        g_workerTab=-1;
+        tabBusyLeave(w.tabId);
     }
     return 0;
 }
@@ -2905,6 +3616,9 @@ static INT_PTR CALLBACK siteDlgProc(HWND dlg,UINT m,WPARAM wp,LPARAM){
             SetDlgItemTextW(dlg,4010,utf8ToWide(g_sessTmp.jumpHost).c_str());
             SetDlgItemTextW(dlg,4011,utf8ToWide(g_sessTmp.jumpUser).c_str());
             SetDlgItemTextW(dlg,4026,utf8ToWide(g_sessTmp.jumpPass).c_str());
+            SetDlgItemTextW(dlg,4028,DW(DK_JUMPPORT).c_str());
+            { wchar_t jp[16]=L""; if(g_sessTmp.jumpPort>0) swprintf(jp,16,L"%d",g_sessTmp.jumpPort);
+              SetDlgItemTextW(dlg,4029,jp); }   // empty = inherit global jumpPort
             {   // 4008 is an editable combo: existing folders plus the current value
                 HWND fc=GetDlgItem(dlg,4008);
                 SendMessageW(fc,CB_RESETCONTENT,0,0);
@@ -2958,6 +3672,8 @@ static INT_PTR CALLBACK siteDlgProc(HWND dlg,UINT m,WPARAM wp,LPARAM){
                     g_sessTmp.jumpHost= getW(4010);
                     g_sessTmp.jumpUser= getW(4011);
                     g_sessTmp.jumpPass= getW(4026);
+                    { int jp=atoi(getW(4029).c_str());
+                      g_sessTmp.jumpPort=(jp>0&&jp<=65535)?jp:0; }   // 0/invalid = global
                 }
                 // S-03: read the selected auth profile (index 0 = none).
                 {   HWND pc=GetDlgItem(dlg,4024);
@@ -3777,6 +4493,15 @@ static INT_PTR CALLBACK masterDlgProc(HWND dlg,UINT m,WPARAM wp,LPARAM){
                 }
                 if(nw.empty()){ MessageBoxW(dlg,utf8ToWide(L(S_MASTER_NEW)).c_str(),L"craftFtp",MB_ICONINFORMATION); return TRUE; }
                 if(nw!=cf){ MessageBoxW(dlg,utf8ToWide(L(S_MASTER_ENTER_NEW2)).c_str(),L"craftFtp",MB_ICONWARNING); return TRUE; }
+                // H-14: migrate locked credentials with the OLD password BEFORE
+                // replacing the verifier. Otherwise saveSessions() writes back
+                // old ciphertext and the new key can never decrypt it.
+                { std::string why;
+                  if(!mpMigrateForNewPassword(cur,why)){
+                      MessageBoxW(dlg,utf8ToWide(why).c_str(),L"craftFtp",MB_ICONWARNING);
+                      return TRUE;
+                  }
+                }
                 // 生成校验盐+哈希，并把全部会话密码加密为新格式
                 BYTE salt[16]; BCryptGenRandom(0,salt,16,BCRYPT_USE_SYSTEM_PREFERRED_RNG);
                 g_masterVerifySalt=mpB64enc(salt,16);
@@ -3785,10 +4510,12 @@ static INT_PTR CALLBACK masterDlgProc(HWND dlg,UINT m,WPARAM wp,LPARAM){
                 BYTE esalt[16]; BCryptGenRandom(0,esalt,16,BCRYPT_USE_SYSTEM_PREFERRED_RNG);
                 g_masterEncSalt=mpB64enc(esalt,16);
                 g_masterPass=nw; g_masterEnabled=true;
+                if(g_cfgSocksPassStored.empty() && !g_cfgSocksPass.empty()) g_cfgSocksPassStored.clear();
                 // legacy key (reads any v2 record) + v3 key (writes everything)
                 if(mpDeriveKey(nw,salt,16,100000,g_masterKey)) g_masterKeyValid=true;
                 if(mpDeriveKey(nw,esalt,16,150000,g_masterV3Key)) g_masterV3KeyValid=true;
                 saveSessions();                       // 触发 pass 字段重写为 enc:v3 密文
+                saveAppSettings();                    // proxy password uses the same vault keys
                 MessageBoxW(dlg,utf8ToWide(L(S_MASTER_SET_OK)).c_str(),L"craftFtp",MB_ICONINFORMATION);
                 masterSetStatus(dlg);
                 EnableWindow(GetDlgItem(dlg,3401),TRUE);
@@ -3805,6 +4532,7 @@ static INT_PTR CALLBACK masterDlgProc(HWND dlg,UINT m,WPARAM wp,LPARAM){
                 g_masterV3KeyValid=false; memset(g_masterV3Key,0,sizeof(g_masterV3Key));   // P-13
                 g_masterVerifySalt.clear(); g_masterVerifyHash.clear(); g_masterEncSalt.clear();
                 saveSessions();
+                saveAppSettings();
                 MessageBoxW(dlg,utf8ToWide(L(S_MASTER_CLEARED)).c_str(),L"craftFtp",MB_ICONINFORMATION);
                 masterSetStatus(dlg);
                 SetDlgItemTextW(dlg,3405,utf8ToWide(L(S_MASTER_SET)).c_str());
@@ -3927,8 +4655,8 @@ static std::vector<std::tuple<std::string,bool,unsigned long long,unsigned long 
         }
         return out;
     }
-    std::string esc=rootDir; // rootDir 以 / 开头
-    std::string script="cd \""+esc+"\"\nfind . -type d -exec stat -c 'd\\t%s\\t%Y\\t%n' {} \\;\n"
+    std::string esc=sftpShellQuote(rootDir); // never interpolate an untrusted path into sh
+    std::string script="cd "+esc+"\nfind . -type d -exec stat -c 'd\\t%s\\t%Y\\t%n' {} \\;\n"
         "find . -type f -exec stat -c 'f\\t%s\\t%Y\\t%n' {} \\;\n";
     std::string o;
     if(!sftpRun(hwnd,script,o)) return out;
@@ -3957,16 +4685,27 @@ static std::vector<std::tuple<std::string,bool,unsigned long long,unsigned long 
     std::vector<std::string> dirs; dirs.push_back("");
     while(!dirs.empty()){
         std::string rel=dirs.back(); dirs.pop_back();
-        std::string full=rootDir+(rel.empty()?"":"\\"+rel);
+        // H-11: keep canonical '/' in rel paths (matching the remote scanner),
+        // but use '\' for the actual Win32 path.
+        std::string winRel=rel; for(char& c:winRel) if(c=='/') c='\\';
+        std::string full=rootDir+(winRel.empty()?"":"\\"+winRel);
         std::vector<FileInfo> lst; listLocal(full,lst);
         for(auto& fi:lst){
             if(fi.name=="..") continue;   // listLocal 顶部插入的上级项
-            std::string rp=rel.empty()?fi.name:rel+"\\"+fi.name;
+            std::string rp=rel.empty()?fi.name:rel+"/"+fi.name;
             out.push_back(std::make_tuple(rp,fi.isDir,fi.size,fi.mtime));
             if(fi.isDir&&recurse) dirs.push_back(rp);
         }
     }
     return out;
+}
+// H-11: canonical sync relative-path separator is '/'. Both scanners and every
+// map key (plan, override, dirTaskId) must use it; otherwise depth>=2 paths
+// never match across sides and "upload-only + delete orphans" marks real remote
+// files for deletion.
+static std::string syncNormRel(const std::string& p){
+    std::string r=p; for(char& c:r) if(c=='\\') c='/';
+    return r;
 }
 // 计算同步计划（不执行）。dirMode: 0 双向 1 仅上传 2 仅下载；del=删除孤立。
 // 目录与文件统一按相对路径升序处理：父目录（路径更短的前缀）天然排在子项之前，
@@ -3979,8 +4718,8 @@ static std::vector<SyncItem> syncComputePlan(
     std::vector<SyncItem> plan;
     std::map<std::string,std::pair<unsigned long long,unsigned long long>> lmap,rmap;
     std::map<std::string,bool> lisDir,risDir;
-    for(auto&t:local){ lmap[std::get<0>(t)]=std::make_pair(std::get<2>(t),std::get<3>(t)); lisDir[std::get<0>(t)]=std::get<1>(t); }
-    for(auto&t:remote){ rmap[std::get<0>(t)]=std::make_pair(std::get<2>(t),std::get<3>(t)); risDir[std::get<0>(t)]=std::get<1>(t); }
+    for(auto&t:local){ std::string p=syncNormRel(std::get<0>(t)); lmap[p]=std::make_pair(std::get<2>(t),std::get<3>(t)); lisDir[p]=std::get<1>(t); }
+    for(auto&t:remote){ std::string p=syncNormRel(std::get<0>(t)); rmap[p]=std::make_pair(std::get<2>(t),std::get<3>(t)); risDir[p]=std::get<1>(t); }
     std::set<std::string> allp;
     for(auto&kv:lmap) allp.insert(kv.first);
     for(auto&kv:rmap) allp.insert(kv.first);
@@ -4048,18 +4787,15 @@ static std::string syncRemoteAbs(const std::string& rel){
 // 追加建目录动作到 plan，保持目录先于其下文件的顺序（按路径深度升序）。
 static void syncEnsureParentDirs(std::vector<SyncItem>& plan){
     std::set<std::string> have,need;
-    for(auto&x:plan) if(x.isDir&&x.action!=SA_DELLOCAL&&x.action!=SA_DELREMOTE) have.insert(x.relPath);
+    for(auto&x:plan) if(x.isDir&&x.action!=SA_DELLOCAL&&x.action!=SA_DELREMOTE) have.insert(syncNormRel(x.relPath));
     std::vector<std::string> add;
     for(auto&x:plan){
         if(x.isDir) continue;
-        std::string p=x.relPath; std::string::size_type sl;
-        while((sl=p.find_last_of("/\\"))!=std::string::npos){
+        std::string p=syncNormRel(x.relPath); std::string::size_type sl;
+        while((sl=p.find_last_of('/'))!=std::string::npos){
             p=p.substr(0,sl);
-            std::string norm=p; for(auto&c:norm) if(c=='\\') c='/';
-            // have 存放的是 syncScanLocalTree 的原始 relPath（'\' 分隔）。
-            // 归一化到 '\' 以与 have 的键一致，避免重复插入父目录。
-            std::string normBs=p; for(auto&c:normBs) if(c=='/') c='\\';
-            if(!have.count(normBs)&&!need.count(normBs)){ need.insert(normBs); add.push_back(normBs); }
+            // H-11: plan keys and have/need are all canonical '/' now.
+            if(!have.count(p)&&!need.count(p)){ need.insert(p); add.push_back(p); }
         }
     }
     // 按路径深度升序（父先于子），插入到 plan 开头之后（目录段），动作为 UPLOAD(建目录)
@@ -4100,11 +4836,12 @@ static DWORD WINAPI syncScanThreadProc(LPVOID p){
 // F-05: 同步计划 -> 文本报告（仅比较/导出用）。返回 UTF-8 文本。
 static std::string syncReportText(const std::vector<SyncItem>& plan){
     std::string out=L(S_SYNC_DIFF_COL); out+="\n";
-    char line[512];
     for(size_t i=0;i<plan.size();++i){
         const SyncItem& x=plan[i];
-        sprintf(line,"[%zu] %s\t%s\n",i+1,x.relPath.c_str(),syncActionText(x.action).c_str());
-        out+=line;
+        // P0#17: relPath comes from a filesystem/server name and has no length
+        // bound — sprintf into char[512] was a stack overflow vector.
+        out += "[" + std::to_string(i+1) + "] " + x.relPath + "\t" +
+               syncActionText(x.action) + "\n";
     }
     return out;
 }
@@ -4360,15 +5097,14 @@ static INT_PTR CALLBACK syncDlgProc(HWND dlg,UINT m,WPARAM wp,LPARAM lp){    swi
                 }
                 for(auto&x:g_syncPlan){
                     std::string rabs=syncRemoteAbs(x.relPath), labs=syncLocalAbs(x.relPath);
-                    // find the longest directory prefix that owns this item.
-                    // sync paths use '\' separators (syncScanLocalTree), so the
-                    // prefix match must use the same separator as x.relPath.
+                    // Find the longest directory prefix owning this item.
+                    // H-11: sync rel paths are canonical '/' on both sides.
                     int pid=0;
                     if(!x.isDir){
                         std::string best=""; int bestId=0;
                         for(auto&kv:dirTaskId){
-                            std::string d=kv.first;
-                            if(d.back()!='/'&&d.back()!='\\') d+="\\";
+                            std::string d=syncNormRel(kv.first);
+                            if(!d.empty()&&d.back()!='/') d+="/";
                             if(x.relPath.size()>d.size() && x.relPath.compare(0,d.size(),d)==0 && d.size()>best.size()){
                                 best=d; bestId=kv.second;
                             }
@@ -4389,8 +5125,16 @@ static INT_PTR CALLBACK syncDlgProc(HWND dlg,UINT m,WPARAM wp,LPARAM lp){    swi
                         default: break;  // CONFLICT/NONE 跳过
                     }
                 }
-                char b[256]; sprintf(b,"Queued: %d dirs, %d up, %d down, %d del",nDir,nUp,nDown,nDel);
-                logLine(b); logLine(L(S_SYNC_START));
+                WaitForSingleObject(g_qMutex,INFINITE);
+                for(auto& kv:dirTaskId){
+                    auto dt=g_tasks.find(kv.second);
+                    if(dt!=g_tasks.end()) dt->second.scanDone=true;
+                }
+                for(auto& kv:dirTaskId) maybeFinishDirectoryTask(kv.second);
+                ReleaseMutex(g_qMutex);
+                logLine("Queued: "+std::to_string(nDir)+" dirs, "+std::to_string(nUp)+
+                        " up, "+std::to_string(nDown)+" down, "+std::to_string(nDel)+" del");
+                logLine(L(S_SYNC_START));
                 EndDialog(dlg,IDOK); return TRUE;
             }
                         if(LOWORD(wp)==IDCANCEL){ EndDialog(dlg,IDCANCEL); return TRUE; }
@@ -4408,32 +5152,102 @@ static void showFolderSync(HWND h,bool compareOnly=false){
 }
 
 // ---- F-08 Windows Explorer interoperability ----
-// Lightweight XML tag extractor for Xshell session files. Finds the first
-// occurrence of "<tag ...>value</tag>" and returns the value (case-insensitive
-// on the tag name, which varies across Xshell versions: <Host>/<HOST>/<UserName>/<USERID>).
-static std::string xmlTagValue(const std::string& xml,const std::string& tag){
-    size_t p=0; std::string low=xml;
-    for(auto&c:low) c=(char)tolower((unsigned char)c);
-    std::string tl=tag; for(auto&c:tl) c=(char)tolower((unsigned char)c);
-    std::string pat="<"+tl+">";
-    p=low.find(pat);
-    if(p==std::string::npos){ pat="<"+tl+" "; p=low.find(pat); }
-    if(p==std::string::npos) return "";
-    p+=pat.size();
-    // stop at the closing tag or '<'
-    std::string cl="</"+tl+">";
-    size_t e=low.find(cl,p);
-    if(e==std::string::npos){ e=low.find('<',p); }
-    if(e==std::string::npos||e<p) return "";
-    std::string v=xml.substr(p,e-p);
-    // strip whitespace / CDATA
-    while(!v.empty()&&(v.front()==' '||v.front()=='\t'||v.front()=='\r'||v.front()=='\n')) v.erase(v.begin());
-    while(!v.empty()&&(v.back()==' '||v.back()=='\t'||v.back()=='\r'||v.back()=='\n')) v.pop_back();
-    if(v.rfind("<![CDATA[",0)==0&&v.size()>=9&&v.substr(v.size()-3)=="]]>") v=v.substr(9,v.size()-12);
-    return v;
+// ---- Xshell .xsh import, aligned with craftShell's SessionStore::ImportXshFull ----
+// .xsh is an INI document (usually UTF-16LE with BOM), not loose XML. A section-
+// aware parser is required to read [CONNECTION] / [CONNECTION:AUTHENTICATION] /
+// [CONNECTION:PROXY] the same way craftShell does.
+struct XshIni {
+    std::string current;
+    std::vector<std::pair<std::string, std::vector<std::pair<std::string,std::string>>>> sections;
+    std::vector<std::pair<std::string,std::string>>* cur() {
+        for (auto& s : sections) if (s.first == current) return &s.second;
+        return nullptr;
+    }
+    void set(const std::string& k, const std::string& v) {
+        auto* s = cur();
+        if (!s) { sections.push_back({current, {}}); s = &sections.back().second; }
+        for (auto& kv : *s) if (kv.first == k) { kv.second = v; return; }
+        s->push_back({k, v});
+    }
+    std::string get(const std::string& sec, const std::string& k, const std::string& def="") const {
+        for (auto& s : sections) if (s.first == sec)
+            for (auto& kv : s.second) if (kv.first == k) return kv.second;
+        return def;
+    }
+};
+static std::string xshTrim(const std::string& s) {
+    size_t a=0,b=s.size();
+    while (a<b && (s[a]==' '||s[a]=='\t'||s[a]=='\r'||s[a]=='\n')) ++a;
+    while (b>a && (s[b-1]==' '||s[b-1]=='\t'||s[b-1]=='\r'||s[b-1]=='\n')) --b;
+    return s.substr(a,b-a);
 }
-// Xshell stores sessions as one XML file per session under the Documents folder.
-// Try the versioned paths (5..8) and the unversioned NetSarang path.
+// Narrow paths from FindFirstFileA / GetCommandLineA / CRAFTFTP_XSHELL_DIR are
+// in the system ANSI code page (GBK on Chinese Windows), NOT UTF-8. Converting
+// them as UTF-8 broke every CJK session name in Xshell backups. Bridge them
+// explicitly at the file-I/O boundary.
+static std::wstring mbcsToWide(const std::string& s){
+    if(s.empty()) return L"";
+    int need=MultiByteToWideChar(CP_ACP,0,s.data(),(int)s.size(),nullptr,0);
+    std::wstring w((size_t)(need>0?need:0),L'\0');
+    if(need>0) MultiByteToWideChar(CP_ACP,0,s.data(),(int)s.size(),&w[0],need);
+    return w;
+}
+static std::string mbcsToUtf8(const std::string& s){ return wideToUtf8(mbcsToWide(s)); }
+static std::string wideToMbcs(const std::wstring& w){
+    if(w.empty()) return "";
+    int need=WideCharToMultiByte(CP_ACP,0,w.data(),(int)w.size(),nullptr,0,nullptr,nullptr);
+    std::string s((size_t)(need>0?need:0),'\0');
+    if(need>0) WideCharToMultiByte(CP_ACP,0,w.data(),(int)w.size(),&s[0],need,nullptr,nullptr);
+    return s;
+}
+// BOM-aware decode: UTF-8 / UTF-16LE (with or without BOM). Uses a wide path so
+// CJK session file names survive (craftShell ReadUtf16File equivalent).
+static bool readXshText(const std::string& file, std::string& out) {
+    FILE* fp = _wfopen(mbcsToWide(file).c_str(), L"rb");
+    if (!fp) return false;
+    std::string raw;
+    char buf[4096]; size_t n;
+    while ((n=fread(buf,1,sizeof(buf),fp))>0) raw.append(buf,n);
+    fclose(fp);
+    if (raw.empty()) return false;
+    const unsigned char* d=(const unsigned char*)raw.data();
+    if (raw.size()>=3 && d[0]==0xEF && d[1]==0xBB && d[2]==0xBF) { out=raw.substr(3); return true; }
+    if (raw.size()>=2 && d[0]==0xFF && d[1]==0xFE) {
+        std::wstring w; w.reserve((raw.size()-2)/2);
+        for (size_t i=2;i+1<raw.size();i+=2)
+            w.push_back((wchar_t)(d[i]|((unsigned)d[i+1]<<8)));
+        out=wideToUtf8(w); return !out.empty();
+    }
+    // No BOM: NUL bytes mean UTF-16LE; otherwise UTF-8/ASCII.
+    if (memchr(raw.data(),0,raw.size()) && raw.size()%2==0) {
+        std::wstring w; w.reserve(raw.size()/2);
+        for (size_t i=0;i+1<raw.size();i+=2)
+            w.push_back((wchar_t)(d[i]|((unsigned)d[i+1]<<8)));
+        out=wideToUtf8(w); return !out.empty();
+    }
+    out=raw; return true;
+}
+static void parseXshIni(const std::string& text, XshIni& ini) {
+    // Manual line split: std::getline instantiates exception-handling code and
+    // this build uses /GS- without /EHsc (C4530 warning).
+    size_t pos=0;
+    while (pos<text.size()) {
+        size_t nl=text.find('\n',pos);
+        std::string line=text.substr(pos,(nl==std::string::npos?text.size():nl)-pos);
+        pos=(nl==std::string::npos)?text.size():nl+1;
+        line=xshTrim(line);
+        if (line.empty()) continue;
+        if (line[0]=='[' && line.back()==']') {
+            ini.current=line.substr(1,line.size()-2);
+            ini.sections.push_back({ini.current,{}});
+        } else {
+            size_t eq=line.find('=');
+            if (eq!=std::string::npos) ini.set(xshTrim(line.substr(0,eq)),xshTrim(line.substr(eq+1)));
+        }
+    }
+}
+// Xshell stores sessions as one .xsh file per session under Documents. Try the
+// versioned paths (5..8) and the unversioned NetSarang path.
 static std::vector<std::string> xshellSessionDirs(){
     std::vector<std::string> dirs;
     // Test hook: CRAFTFTP_XSHELL_DIR overrides the default scan paths so
@@ -4451,28 +5265,19 @@ static std::vector<std::string> xshellSessionDirs(){
     }
     return dirs;
 }
-// Parse one Xshell .xsh/.xh session file into a craftFtp Session. Returns false
-// when the file has no usable host (or an unsupported protocol).
+// Parse one Xshell .xsh/.xh file into a craftFtp Session. Returns false when
+// the file has no usable host or uses an unsupported protocol.
 static bool parseXshellSession(const std::string& file,Session& out){
-    FILE* fp=fopen(file.c_str(),"rb");
-    if(!fp) return false;
-    std::string xml;
-    char buf[4096]; size_t n;
-    while((n=fread(buf,1,sizeof(buf),fp))>0) xml.append(buf,n);
-    fclose(fp);
-    // Try UTF-16 decode if BOM present (some Xshell versions write UTF-16).
-    if(xml.size()>=2 && (unsigned char)xml[0]==0xFF && (unsigned char)xml[1]==0xFE){
-        std::wstring w; w.reserve(xml.size()/2);
-        for(size_t i=2;i+1<xml.size();i+=2) w.push_back((wchar_t)((unsigned char)xml[i]|(((unsigned char)xml[i+1])<<8)));
-        xml=wideToUtf8(w);
-    }
-    std::string host=xmlTagValue(xml,"Host");
-    if(host.empty()) host=xmlTagValue(xml,"hostname");
-    if(host.empty()) return false;
-    std::string user=xmlTagValue(xml,"UserName");
-    if(user.empty()) user=xmlTagValue(xml,"USERID");
-    std::string proto=xmlTagValue(xml,"Protocol");
-    std::string portS=xmlTagValue(xml,"Port");
+    std::string text;
+    if (!readXshText(file,text)) return false;
+    XshIni ini; parseXshIni(text,ini);
+    std::string host=ini.get("CONNECTION","Host");
+    if (host.empty()) host=ini.get("CONNECTION","hostname");
+    if (host.empty()) return false;
+    std::string user=ini.get("CONNECTION:AUTHENTICATION","UserName");
+    if (user.empty()) user=ini.get("CONNECTION:AUTHENTICATION","USERID");
+    std::string proto=ini.get("CONNECTION","Protocol");
+    std::string portS=ini.get("CONNECTION","Port");
     // Map Xshell protocol -> craftFtp proto (only network file protocols).
     std::string cp="SFTP";
     std::string pu=proto; for(auto&c:pu) c=(char)toupper((unsigned char)c);
@@ -4481,42 +5286,259 @@ static bool parseXshellSession(const std::string& file,Session& out){
     else if(pu.find("FTP")!=std::string::npos) cp="FTP";
     else if(pu.find("SSH")!=std::string::npos||pu.find("SFTP")!=std::string::npos) cp="SFTP";
     else return false;   // TELNET/SERIAL unsupported
-    out.name=xmlTagValue(xml,"Name");
-    if(out.name.empty()){ // fall back to file name
-        out.name=file; auto sl=out.name.find_last_of("/\\"); if(sl!=std::string::npos) out.name=out.name.substr(sl+1);
-        auto dot=out.name.rfind('.'); if(dot!=std::string::npos) out.name=out.name.substr(0,dot);
-    }
+    size_t fileSlash=file.find_last_of("/\\");
+    std::string basename=(fileSlash==std::string::npos)?file:file.substr(fileSlash+1);
+    auto dot=basename.rfind('.'); if(dot!=std::string::npos) basename=basename.substr(0,dot);
+    out.name=mbcsToUtf8(basename);   // FindFirstFileA path is ANSI, not UTF-8
     out.host=host; out.user=user;
-    out.port=portS.empty()?((cp=="SFTP")?22:21):atoi(portS.c_str());
+    int defPort=(cp=="SFTP")?22:21;
+    int port=portS.empty()?defPort:atoi(portS.c_str());
+    out.port=(port<=0||port>65535)?defPort:port;   // craftShell: normalize 0/garbage
     out.proto=cp;
-    out.pass.clear(); out.fav=false; out.folder=""; out.keyPath=""; out.jumpHost=""; out.jumpUser=""; out.jumpPass=""; out.jumpPassStored=""; out.comment="";
+    // Named key under Xshell's "User Key" folder -> ~/.ssh/<name> if it exists.
+    std::string userKey=ini.get("CONNECTION:AUTHENTICATION","UserKey");
+    char home[MAX_PATH]={0};
+    if (!userKey.empty() && SUCCEEDED(SHGetFolderPathA(nullptr,CSIDL_PROFILE,nullptr,0,home))) {
+        std::string sshDir=std::string(home)+"\\.ssh";
+        const char* exts[]={"",".ppk",".pem",".key"};
+        for (auto* e:exts) {
+            std::string cand=sshDir+"\\"+userKey+e;
+            if (GetFileAttributesA(cand.c_str())!=INVALID_FILE_ATTRIBUTES) { out.keyPath=cand; break; }
+        }
+        if (out.keyPath.empty()) out.keyPath=sshDir+"\\"+userKey;
+    }
+    // Xshell groups sessions by the immediate parent folder of the .xsh file.
+    if (fileSlash!=std::string::npos && fileSlash>0) {
+        size_t sl2=file.find_last_of("/\\",fileSlash-1);
+        if (sl2!=std::string::npos) {
+            std::string parent=file.substr(sl2+1,fileSlash-sl2-1);
+            std::string pl=parent; for (auto& c:pl) c=(char)tolower((unsigned char)c);
+            if (!parent.empty() && pl!="sessions") out.folder=mbcsToUtf8(parent);
+        }
+    }
+    // Jump host: craftShell already handles the ProxyJump transport. Keep the
+    // bastion declared by the source file so an imported session doesn't lose
+    // it; a bare profile name is NOT treated as a hostname.
+    int jport=0;
+    std::string jh=ini.get("CONNECTION:PROXY","ProxyHost");
+    if (jh.empty()) jh=ini.get("CONNECTION:PROXY","Host");
+    if (jh.empty()) {
+        std::string ref=ini.get("CONNECTION:PROXY","Proxy");
+        size_t at=ref.find('@');
+        if (at!=std::string::npos && at+1<ref.size()) {
+            out.jumpUser=ref.substr(0,at);
+            std::string tail=ref.substr(at+1);
+            size_t colon=tail.rfind(':');
+            if (colon!=std::string::npos) {
+                jh=tail.substr(0,colon);
+                int p=atoi(tail.substr(colon+1).c_str());
+                if (p>0 && p<=65535) jport=p;
+            } else jh=tail;
+        }
+    }
+    out.jumpHost=jh;
+    // Xshell stores the bastion port in ProxyPort; an explicit key wins over a
+    // port embedded in the user@host:port reference. 0 = inherit global.
+    std::string jps=ini.get("CONNECTION:PROXY","ProxyPort");
+    if (!jps.empty()) { int p=atoi(jps.c_str()); if (p>0 && p<=65535) jport=p; }
+    out.jumpPort=jh.empty()?0:jport;
+    std::string ju=ini.get("CONNECTION:PROXY","ProxyUser");
+    if (ju.empty()) ju=ini.get("CONNECTION:PROXY","User");
+    if (!ju.empty()) out.jumpUser=ju;
+    // Passwords are never guessed from an .xsh; jumpPass stays empty and the
+    // existing "same account -> reuse target password" rule applies.
+    out.pass.clear(); out.fav=false;
+    out.jumpPass.clear(); out.jumpPassStored.clear(); out.comment.clear();
     return true;
+}
+// sessions_ui.inc is included later in this file; declare the tree rebuild so
+// imports can refresh the manager immediately instead of requiring a restart.
+static void sessionTreeBuild();
+
+// craftShell ImportXshellDir equivalent: recursive walk, directory names become
+// session groups. Depth-capped and tolerant of unreadable subdirectories.
+static void collectXshFiles(const std::string& dir,std::vector<std::string>& files,int depth=0){
+    if(depth>8) return;
+    WIN32_FIND_DATAA fd;
+    HANDLE h=FindFirstFileA((dir+"\\*").c_str(),&fd);
+    if(h==INVALID_HANDLE_VALUE) return;
+    do{
+        std::string name=fd.cFileName;
+        if(fd.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY){
+            if(name!="."&&name!="..") collectXshFiles(dir+"\\"+name,files,depth+1);
+        }else{
+            size_t dot=name.rfind('.');
+            if(dot==std::string::npos) continue;
+            std::string ext=name.substr(dot);
+            for(auto&c:ext) c=(char)tolower((unsigned char)c);
+            if(ext==".xsh"||ext==".xh") files.push_back(dir+"\\"+name);
+        }
+    }while(FindNextFileA(h,&fd));
+    FindClose(h);
+}
+// craftShell BUG-29: host:port alone collapsed distinct sessions on the same
+// server. Include user and name so different jump hosts / options survive.
+static std::string sessionDedupeKey(const Session& s){
+    return s.host+":"+std::to_string(s.port)+"@"+s.user+"#"+s.name;
+}
+static bool addImportedSession(const Session& s,bool replace){
+    std::string key=sessionDedupeKey(s);
+    for(auto& ex:g_sessions){
+        if(sessionDedupeKey(ex)!=key) continue;
+        if(replace){ ex=s; return true; }
+        return false;
+    }
+    g_sessions.push_back(s); return true;
+}
+static void deleteXshTree(const std::string& dir){
+    WIN32_FIND_DATAA fd;
+    HANDLE h=FindFirstFileA((dir+"\\*").c_str(),&fd);
+    if(h==INVALID_HANDLE_VALUE){ RemoveDirectoryA(dir.c_str()); return; }
+    do{
+        std::string p=dir+"\\"+fd.cFileName;
+        if(fd.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY){
+            std::string n=fd.cFileName;
+            if(n!="."&&n!="..") deleteXshTree(p);
+        }else DeleteFileA(p.c_str());
+    }while(FindNextFileA(h,&fd));
+    FindClose(h); RemoveDirectoryA(dir.c_str());
+}
+// Import one .xsh/.xh or an .xts backup (ZIP). .xts is unpacked with Windows'
+// own bsdtar (no third-party zip dependency), then the Xshell/ tree is walked
+// recursively so sub-folder names become session groups. Returns count added.
+static int importSessionFilePath(const std::string& path,std::string& err){
+    int imported=0;
+    std::string low=path; for(auto&c:low) c=(char)tolower((unsigned char)c);
+    if(low.size()>4 && low.compare(low.size()-4,4,".xts")==0){
+        char tmpBase[MAX_PATH]={}; GetTempPathA(MAX_PATH,tmpBase);
+        std::string tmp=std::string(tmpBase)+"craftftp_xts_"+std::to_string(GetCurrentProcessId())+"_"+std::to_string(GetTickCount64());
+        CreateDirectoryA(tmp.c_str(),nullptr);
+        char sysDir[MAX_PATH]={}; GetSystemDirectoryA(sysDir,MAX_PATH);
+        std::string exe=std::string(sysDir)+"\\tar.exe";
+        std::string args="\""+exe+"\" -xf \""+path+"\" -C \""+tmp+"\"";
+        STARTUPINFOA si{}; PROCESS_INFORMATION pi{};
+        si.cb=sizeof(si); si.dwFlags=STARTF_USESHOWWINDOW; si.wShowWindow=SW_HIDE;
+        bool ok=CreateProcessA(exe.c_str(),&args[0],nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,nullptr,&si,&pi);
+        if(ok){
+            WaitForSingleObject(pi.hProcess,INFINITE);
+            DWORD code=0; GetExitCodeProcess(pi.hProcess,&code);
+            CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+            if(code!=0) err="解压失败（tar 返回 "+std::to_string((int)code)+"）";
+        }else err="无法启动 tar.exe";
+        if(err.empty()){
+            std::vector<std::string> files;
+            collectXshFiles(tmp+"\\Xshell",files);
+            for(auto&f:files){ Session s; if(parseXshellSession(f,s)&&addImportedSession(s,false)) ++imported; }
+            if(files.empty()) err="备份中未找到 Xshell\\*.xsh 会话文件";
+        }
+        deleteXshTree(tmp);
+    }else{
+        Session s;
+        if(parseXshellSession(path,s) && addImportedSession(s,true)) imported=1;
+        else err="无法解析该会话文件（协议不支持或缺少主机）";
+    }
+    if(imported>0){ saveSessions(); sessionTreeBuild(); }
+    logLine("F-08 file import: "+std::to_string(imported)+" imported");
+    return imported;
+}
+// GUI entry: pick one .xsh/.xts (craftShell App::ImportSessionFile equivalent).
+static void importSessionFileDlg(HWND h){
+    wchar_t file[MAX_PATH]={};
+    OPENFILENAMEW ofn{}; ofn.lStructSize=sizeof(ofn); ofn.hwndOwner=h;
+    ofn.lpstrFilter=L"Xshell 会话 (*.xsh;*.xh;*.xts)\0*.xsh;*.xh;*.xts\0所有文件 (*.*)\0*.*\0";
+    ofn.lpstrFile=file; ofn.nMaxFile=MAX_PATH;
+    ofn.Flags=OFN_FILEMUSTEXIST|OFN_PATHMUSTEXIST;
+    if(!GetOpenFileNameW(&ofn)) return;
+    std::string err;
+    int imported=importSessionFilePath(wideToMbcs(file),err);   // downstream paths are ANSI
+    std::string msg=imported?("已导入 "+std::to_string(imported)+" 个会话"):("导入失败"+(err.empty()?std::string(""):"："+err));
+    MessageBoxW(h,utf8ToWide(msg).c_str(),L"craftFtp",MB_ICONINFORMATION);
 }
 static void importXshellSessions(HWND h,bool silent=false){
     std::vector<std::string> dirs=xshellSessionDirs();
     std::vector<std::string> files;
-    for(auto&d:dirs){
-        WIN32_FIND_DATAA fd; HANDLE f=FindFirstFileA((d+"\\*.xsh").c_str(),&fd);
-        if(f!=INVALID_HANDLE_VALUE){ do{ if(!(fd.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)) files.push_back(d+"\\"+fd.cFileName); }while(FindNextFileA(f,&fd)); FindClose(f); }
-        f=FindFirstFileA((d+"\\*.xh").c_str(),&fd);
-        if(f!=INVALID_HANDLE_VALUE){ do{ if(!(fd.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)) files.push_back(d+"\\"+fd.cFileName); }while(FindNextFileA(f,&fd)); FindClose(f); }
-    }
+    for(auto&d:dirs) collectXshFiles(d,files);
     int imported=0, skipped=0;
     for(auto&file:files){
         Session s;
         if(!parseXshellSession(file,s)){ ++skipped; continue; }
-        // de-dup by host:port
-        bool dup=false;
-        for(auto&ex:g_sessions){ if(ex.host==s.host && ex.port==s.port && ex.proto==s.proto){ dup=true; break; } }
-        if(dup){ ++skipped; continue; }
-        g_sessions.push_back(s); ++imported;
+        if(!addImportedSession(s,false)){ ++skipped; continue; }
+        ++imported;
     }
-    if(imported>0){ saveSessions(); }
-    char msg[256];
-    sprintf(msg,"已导入 %d 个 Xshell 会话%s。（%d 个跳过/重复）",imported,"",skipped);
-    if(imported==0&&skipped==0) sprintf(msg,"未找到 Xshell 会话文件。请确认 Xshell 会话位于 Documents\\NetSarang Computer\\<版本>\\Xshell\\Sessions\\。");
+    if(imported>0){ saveSessions(); sessionTreeBuild(); }
+    std::string msg="已导入 "+std::to_string(imported)+" 个 Xshell 会话。（"+
+                    std::to_string(skipped)+" 个跳过/重复）";
+    if(imported==0&&skipped==0) msg="未找到 Xshell 会话文件。请确认 Xshell 会话位于 Documents\\NetSarang Computer\\<版本>\\Xshell\\Sessions\\。";
     logLine("F-08 import: "+std::to_string(imported)+" imported, "+std::to_string(skipped)+" skipped");
-    if(!silent) MessageBoxA(h,msg,"craftFtp",MB_ICONINFORMATION);
+    if(!silent) MessageBoxW(h,utf8ToWide(msg).c_str(),L"craftFtp",MB_ICONINFORMATION);
+}
+// ---- Export sessions as Xshell .xsh files (craftShell ExportSessionsAsXsh) ----
+static bool writeXshFile(const std::string& path,const std::string& ini){
+    int need=MultiByteToWideChar(CP_UTF8,0,ini.data(),(int)ini.size(),nullptr,0);
+    std::wstring w; w.resize(need>0?(size_t)need:0);
+    if(need>0) MultiByteToWideChar(CP_UTF8,0,ini.data(),(int)ini.size(),&w[0],need);
+    std::string bytes; bytes.reserve(2+w.size()*2);
+    bytes.push_back((char)0xFF); bytes.push_back((char)0xFE);   // UTF-16LE BOM
+    for(wchar_t c:w){ bytes.push_back((char)(c&0xFF)); bytes.push_back((char)((c>>8)&0xFF)); }
+    FILE* fp=_wfopen(utf8ToWide(path).c_str(),L"wb");
+    if(!fp) return false;
+    size_t wr=fwrite(bytes.data(),1,bytes.size(),fp); fclose(fp);
+    return wr==bytes.size();
+}
+static void ensureDirA(const std::string& dir){
+    std::string cur; size_t pos=0;
+    while(pos<dir.size()){
+        size_t next=dir.find_first_of("/\\",pos);
+        cur+=dir.substr(pos,next==std::string::npos?std::string::npos:next-pos);
+        if(!cur.empty()) CreateDirectoryA(cur.c_str(),nullptr);
+        if(next==std::string::npos) break;
+        cur+="\\"; pos=next+1;
+    }
+}
+static void exportSessionsAsXsh(HWND h){
+    BROWSEINFOW bi{}; bi.hwndOwner=h;
+    bi.lpszTitle=L"选择导出文件夹（每个会话一个 .xsh，分组为子文件夹）";
+    bi.ulFlags=BIF_RETURNONLYFSDIRS|BIF_NEWDIALOGSTYLE;
+    LPITEMIDLIST pidl=SHBrowseForFolderW(&bi);
+    if(!pidl) return;
+    wchar_t dirW[MAX_PATH]={};
+    bool got=SHGetPathFromIDListW(pidl,dirW);
+    CoTaskMemFree(pidl);
+    if(!got) return;
+    std::string root=wideToUtf8(dirW);
+    ensureDirA(root);
+    int n=0,failed=0; std::string firstErr;
+    for(const auto& s:g_sessions){
+        std::string outDir=root;
+        if(!s.folder.empty()){
+            std::string f=s.folder; for(auto&c:f) if(c=='/') c='\\';
+            outDir+="\\"+f; ensureDirA(outDir);
+        }
+        std::string name=s.name.empty()?(s.host.empty()?"session":s.host):s.name;
+        for(auto& c:name) if(c==':'||c=='/'||c=='\\'||c=='*'||c=='?'||c=='"'||c=='<'||c=='>'||c=='|') c='_';
+        std::string up=s.proto; for(auto&c:up) c=(char)toupper((unsigned char)c);
+        std::string xp=(up=="SFTP"||up=="SSH")?"SSH":up;
+        std::string ini="[SessionInfo]\r\nVersion=8.1\r\nDescription=Xftp session exported by craftFtp\r\n\r\n";
+        ini+="[CONNECTION]\r\nProtocol="+xp+"\r\nHost="+s.host+"\r\nPort="+std::to_string(s.port)+"\r\n\r\n";
+        ini+="[CONNECTION:AUTHENTICATION]\r\nUserName="+s.user+"\r\n";
+        if(!s.keyPath.empty()){
+            size_t bs=s.keyPath.find_last_of("/\\");
+            ini+="UserKey="+(bs==std::string::npos?s.keyPath:s.keyPath.substr(bs+1))+"\r\n";
+        }
+        ini+="\r\n";
+        if(!s.jumpHost.empty()){
+            ini+="[CONNECTION:PROXY]\r\nProxyHost="+s.jumpHost+"\r\n";
+            ini+="ProxyPort="+std::to_string(s.jumpPort>0?s.jumpPort:(g_cfgJumpPort>0?g_cfgJumpPort:22))+"\r\n";
+            if(!s.jumpUser.empty()) ini+="ProxyUser="+s.jumpUser+"\r\n";
+            ini+="\r\n";
+        }
+        if(writeXshFile(outDir+"\\"+name+".xsh",ini)) ++n;
+        else { ++failed; if(firstErr.empty()) firstErr=outDir+"\\"+name+".xsh"; }
+    }
+    std::string msg="已导出 "+std::to_string(n)+" 个 Xshell 会话到 "+root;
+    if(failed) msg+="（"+std::to_string(failed)+" 个失败："+firstErr+"）";
+    logLine("F-08 export: "+std::to_string(n)+" exported");
+    MessageBoxW(h,utf8ToWide(msg).c_str(),L"craftFtp",MB_ICONINFORMATION);
 }
 static void installShellMenu(HWND h,bool silent=false){
     wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr,exe,MAX_PATH);
@@ -4573,8 +5595,7 @@ static void logFileCsEnsure(){ EnterCriticalSection(&g_logFileCs); }
 static void logToFileMaybe(const std::string& m,int level){
     if(!g_logToFile) return;
     if(level>(g_logLevel>0?g_logLevel:1)) return;
-    logFileCsEnsure();
-    EnterCriticalSection(&g_logFileCs);
+    logFileCsEnsure();   // acquires g_logFileCs — never enter it twice here
     if(!g_logFileHandle){
         // Lazily open once, in append mode. diagDir() returns %LOCALAPPDATA%/craftFtp.
         std::string dir=diagDir();
@@ -4758,7 +5779,14 @@ static DWORD WINAPI ThumbWorker(LPVOID){
                 delete tm; DeleteObject(hb);
             }
         }
-        ResetEvent(g_thumbWake);
+        { EnterCriticalSection(&g_thumbCs);
+          // Only park when nothing is left. g_thumbWake is a MANUAL-reset event
+          // and thumbQueue is the only other SetEvent, so resetting it after a
+          // batch of 8 while items were still queued stranded the rest of the
+          // directory on extension icons. The check and the reset share the lock
+          // with the producer, so a concurrent enqueue cannot be lost either.
+          if(g_thumbPending.empty()) ResetEvent(g_thumbWake);
+          LeaveCriticalSection(&g_thumbCs); }
     }
     CoUninitialize();
     return 0;
@@ -4771,8 +5799,8 @@ static void thumbQueue(const std::string& path){
       // Drop duplicates still pending (already decoded/cached ones skip earlier).
       for(auto&p:g_thumbPending) if(p==path){ LeaveCriticalSection(&g_thumbCs); return; }
       g_thumbPending.push_back(path);
+      SetEvent(g_thumbWake);   // under the lock so the worker's empty-check+reset cannot drop it
       LeaveCriticalSection(&g_thumbCs); }
-    SetEvent(g_thumbWake);
 }
 // Invalidate all in-flight work (called on dir switch / mode change / rebuild).
 static void thumbInvalidate(void){
@@ -4806,26 +5834,38 @@ static void thumbShutdown(void){
     DeleteCriticalSection(&g_thumbCs);
 }
 
+// 缓存上限：每张缩略图是 g_thumbImg 里的一个 GDI 位图（ThumbPx() 尺寸下约
+// 16~64 KB 且占一个 GDI 对象），超过后整体重建。
+static const size_t kThumbCacheMax=256;
+// F-03: 重建缩略图 ImageList（当前 ThumbPx() 尺寸）并清空 path->index 缓存。
+// 没有任何淘汰机制，跨目录浏览会让位图一直累积直到耗尽进程的 GDI 上限。
+// 调用方必须在重建后立刻 populateListView 两个面板：每一行的 iImage 都指向
+// 旧列表的索引。
+static void thumbCacheReset(void){
+    int px=ThumbPx();
+    if(px<=0) return;
+    if(g_thumbImg){ ImageList_Destroy(g_thumbImg); g_thumbImg=nullptr; }
+    g_thumbImg=ImageList_Create(px,px,ILC_COLOR32|ILC_MASK,4,1);
+    g_thumbExtIcon.clear(); g_thumbFileIdx.clear();
+    thumbInvalidate();   // P-02: drop stale in-flight decodes for the old list
+    // 预载文件夹图标（索引 0）。
+    SHFILEINFOW sfi{};
+    SHGetFileInfoW(L"",FILE_ATTRIBUTE_DIRECTORY,&sfi,sizeof(sfi),
+        SHGFI_ICON|SHGFI_LARGEICON|SHGFI_USEFILEATTRIBUTES);
+    g_thumbDirIdx=ImageList_AddIcon(g_thumbImg,sfi.hIcon);
+    if(g_thumbDirIdx<0) g_thumbDirIdx=0;
+    DestroyIcon(sfi.hIcon);
+    g_thumbImgSize=px;
+    ListView_SetImageList(g_locList,g_thumbImg,LVSIL_SMALL);
+    ListView_SetImageList(g_remList,g_thumbImg,LVSIL_SMALL);
+}
 // F-03: 切换缩略图模式。g_thumbSize>0 时创建/复用 g_thumbImg（ThumbPx() 尺寸）
 // 并让两个列表使用它；=0 时恢复 g_paneImg。缩略图缓存随尺寸变化而失效。
 // 不在此刷新列表（调用方负责 refreshLocal/refreshRemote，populateListView 会重设 iImage）。
 static void ApplyThumbMode(void){
     int px=ThumbPx();
     if(px>0){
-        if(!g_thumbImg || g_thumbImgSize!=px){
-            if(g_thumbImg){ ImageList_Destroy(g_thumbImg); g_thumbImg=nullptr; }
-            g_thumbImg=ImageList_Create(px,px,ILC_COLOR32|ILC_MASK,4,1);
-            g_thumbExtIcon.clear(); g_thumbFileIdx.clear();
-            thumbInvalidate();   // P-02: drop stale in-flight decodes for the old size
-            // 预载文件夹图标（索引 0）。
-            SHFILEINFOW sfi{};
-            SHGetFileInfoW(L"",FILE_ATTRIBUTE_DIRECTORY,&sfi,sizeof(sfi),
-                SHGFI_ICON|SHGFI_LARGEICON|SHGFI_USEFILEATTRIBUTES);
-            g_thumbDirIdx=ImageList_AddIcon(g_thumbImg,sfi.hIcon);
-            if(g_thumbDirIdx<0) g_thumbDirIdx=0;
-            DestroyIcon(sfi.hIcon);
-            g_thumbImgSize=px;
-        }
+        if(!g_thumbImg || g_thumbImgSize!=px) thumbCacheReset();
         thumbEnsure();   // P-02: start the decoder worker on first activation
         ListView_SetImageList(g_locList,g_thumbImg,LVSIL_SMALL);
         ListView_SetImageList(g_remList,g_thumbImg,LVSIL_SMALL);
@@ -4919,6 +5959,7 @@ static void populateListView(HWND lv,const std::vector<FileInfo>& items){
     InvalidateRect(lv,nullptr,TRUE);
 }
 static void refreshLocal(){ enqueue(WC_LIST_LOCAL); }
+static void tabBarRefresh();             // fwd (s09_tabs.inc)
 #include "sessions_ui.inc"
 
 // ---- Owner-draw flat toolbar (Xftp style) ----
@@ -4999,6 +6040,8 @@ static void DrawFlatEditBorder(HWND h,HDC dc,bool focused){
         return;
     }
     // 地址栏路径框：常态 1px #B4B4B4，聚焦蓝框（spec §2.6）。
+    // 四边全画——包括右边框。下拉 ▼ 已直接画在 EDIT 客户区右端，按钮只做
+    // 透明命中层，所以右边框必须由 EDIT 自己补齐，整体才像单个控件。
     COLORREF c=focused?RGB(0,120,215):RGB(0xB4,0xB4,0xB4);
     HBRUSH br=CreateSolidBrush(c);
     for(int i=0;i<4;i++) FillRect(dc,&edges[i],br);
@@ -5167,6 +6210,37 @@ static LRESULT CALLBACK FlatEditProc(HWND h,UINT m,WPARAM wp,LPARAM lp,
         }
         EndPaint(h,&ps);
         return 0;
+    }
+    // 地址栏路径框：让 EDIT 正常画文字，再在左端叠加 Windows 系统文件夹小图标、
+    // 右端叠加内嵌 ▼——与 Xftp 地址栏一致。
+    // 注意：EM_SETMARGINS 在控件创建时设置会被 EDIT 后续内部消息重置回 (1,2)，
+    // 导致文字从 x=1 开始画、压住左端文件夹图标。每次 WM_PAINT 前强制重设，
+    // 保证左右 margin 始终为文字让出空间。
+    if((h==g_locPath||h==g_remPath) && m==WM_PAINT){
+        DWORD curM=SendMessageW(h,EM_GETMARGINS,0,0);
+        if(LOWORD(curM)!=DPI(24) || HIWORD(curM)!=DPI(20))
+            SendMessageW(h,EM_SETMARGINS,EC_LEFTMARGIN|EC_RIGHTMARGIN,
+                         MAKELPARAM(DPI(24),DPI(20)));
+        LRESULT r=DefSubclassProc(h,m,wp,lp);
+        HDC dc=GetDC(h);
+        if(dc && g_paneImg){
+            RECT rc; GetClientRect(h,&rc);
+            int ics=DPI(16);
+            int ix=DPI(4), iy=(rc.bottom-rc.top-ics)/2;
+            ImageList_Draw(g_paneImg, g_dirIconIdx, dc, ix, iy, ILD_TRANSPARENT);
+            // 右端内嵌下拉 ▼：直接画在 EDIT 上，不依赖 BS_OWNERDRAW 按钮的
+            // WM_DRAWITEM（那个按钮区的 ▼ 在部分状态下面画不出来）。这样无论
+            // 输入框聚焦/失焦/选中，▼ 都稳定可见。
+            int aw=DPI(7), ah=DPI(4);
+            int dx=rc.right-DPI(14), dy=(rc.bottom-rc.top-ah)/2-DPI(1);
+            HBRUSH b=CreateSolidBrush(RGB(90,96,106));
+            HGDIOBJ op=SelectObject(dc,b);
+            POINT tri[3]={{dx,dy},{dx+aw,dy},{dx+aw/2,dy+ah}};
+            Polygon(dc,tri,3);
+            SelectObject(dc,op); DeleteObject(b);
+        }
+        if(dc) ReleaseDC(h,dc);
+        return r;
     }
     if(m==WM_NCPAINT){
         HDC dc=GetWindowDC(h);
@@ -5375,25 +6449,119 @@ static void botMoveTab(HWND h, int fromContent, int toContent){
     int tmp=g_botTabOrder[fd]; g_botTabOrder[fd]=g_botTabOrder[td]; g_botTabOrder[td]=tmp;
     botSyncTabs(h);
 }
+// ---- 队列列头自绘带：拖拽分隔线调列宽 ------------------------------------
+// 队列用的是 Xftp 1:1 的自绘色带（原生表头被 LVS_NOCOLUMNHEADER 去掉），色带本身
+// 是个 SS_OWNERDRAW 的 STATIC：它和父标签控件对鼠标命中都返回 HTTRANSPARENT，
+// 真实鼠标消息会一路穿透到主窗口。所以色带在 QueueHdrSubProc 里自己认领命中
+// （WM_NCHITTEST → HTCLIENT），命中/拖拽逻辑统一放这里，用屏幕坐标判断。
+static int g_qhDragCol=-1, g_qhDragX=0, g_qhDragW=0;
+static int queueScrollX(){
+    SCROLLINFO si{}; si.cbSize=sizeof(si); si.fMask=SIF_POS;
+    return GetScrollInfo(g_queue,SB_HORZ,&si)?(int)si.nPos:0;
+}
+// 鼠标 x（色带客户区坐标）落在哪一列的右缘分隔线上；不在附近返回 -1。
+static int qHeaderDividerAt(int x){
+    int acc=-queueScrollX();
+    for(int i=0;i<g_colWCount[CLW_QUEUE];++i){
+        LVCOLUMNW col{}; col.mask=LVCF_WIDTH;
+        if(!ListView_GetColumn(g_queue,i,&col)) break;
+        acc+=col.cx;
+        if(abs(x-acc)<=DPI(6)) return i;
+    }
+    return -1;
+}
+// 色带上的鼠标处理：悬停分隔线换左右箭头、按住开始拖拽、移动调宽、抬起收尾。
+// 返回 true 表示这条消息已被色带消费（调用方直接返回，不再走控件默认行为）。
+// 位置取自消息坐标（换成屏幕坐标后与色带矩形比较）；WM_SETCURSOR 不带坐标，取光标位置。
+static bool qHeaderMouse(HWND h, UINT m, LPARAM lp){
+    if(!g_qHeader || !IsWindowVisible(g_qHeader)) return false;
+    // 拖拽中光标即使移出色带也保持左右箭头（原生表头行为），否则拖进列表区会闪回箭头。
+    if(m==WM_SETCURSOR && g_qhDragCol>=0){ SetCursor(LoadCursorW(nullptr,IDC_SIZEWE)); return true; }
+    RECT br; GetWindowRect(g_qHeader,&br);
+    POINT pt;
+    if(m==WM_SETCURSOR) GetCursorPos(&pt);
+    else { pt.x=(short)LOWORD(lp); pt.y=(short)HIWORD(lp); ClientToScreen(h,&pt); }
+    if(m==WM_SETCURSOR || m==WM_LBUTTONDOWN){
+        if(!PtInRect(&br,pt)) return false;
+        int x=pt.x-br.left;
+        int col=qHeaderDividerAt(x);
+        if(col<0) return false;
+        if(m==WM_SETCURSOR){ SetCursor(LoadCursorW(nullptr,IDC_SIZEWE)); return true; }
+        LVCOLUMNW c{}; c.mask=LVCF_WIDTH;
+        if(!ListView_GetColumn(g_queue,col,&c)) return false;
+        g_qhDragCol=col; g_qhDragX=x; g_qhDragW=c.cx;
+        SetCapture(h);
+        return true;
+    }
+    if(g_qhDragCol<0) return false;
+    int x=pt.x-br.left;
+    if(m==WM_MOUSEMOVE){
+        int nw=g_qhDragW+(x-g_qhDragX); if(nw<DPI(24)) nw=DPI(24);
+        ListView_SetColumnWidth(g_queue,g_qhDragCol,nw);
+        InvalidateRect(g_qHeader,nullptr,TRUE);
+        return true;
+    }
+    if(m==WM_LBUTTONUP){
+        LVCOLUMNW c{}; c.mask=LVCF_WIDTH;
+        if(ListView_GetColumn(g_queue,g_qhDragCol,&c) && c.cx>0 && g_qhDragCol<12)
+            g_colW[CLW_QUEUE][g_qhDragCol]=c.cx;
+        g_qhDragCol=-1;
+        if(GetCapture()==h) ReleaseCapture();
+        saveAppSettings();      // 列宽持久化（原生表头已隐藏，HDN_ENDTRACK 不会来）
+        InvalidateRect(g_qHeader,nullptr,TRUE);
+        return true;
+    }
+    return false;
+}
+static LRESULT CALLBACK QueueHdrSubProc(HWND h,UINT m,WPARAM wp,LPARAM lp,
+                                        UINT_PTR idSub, DWORD_PTR ref){
+    (void)idSub;(void)ref;
+    // 实测（cf_hit3）：色带（SS_OWNERDRAW STATIC）与它的父标签控件在该点都返回
+    // HTTRANSPARENT(-1)，真实鼠标的命中测试会一路穿透到主窗口，色带和标签控件都
+    // 收不到任何鼠标消息。必须由色带自己认领命中，列宽拖拽在真实鼠标下才有效。
+    if(m==WM_NCHITTEST) return HTCLIENT;
+    if(m==WM_SETCURSOR || m==WM_LBUTTONDOWN || m==WM_MOUSEMOVE || m==WM_LBUTTONUP){
+        if(qHeaderMouse(h,m,lp)) return m==WM_SETCURSOR ? TRUE : 0;
+    }
+    if(m==WM_CAPTURECHANGED) g_qhDragCol=-1;
+    return DefSubclassProc(h,m,wp,lp);
+}
+// 列表横向滚动/尺寸变化后，自绘色带要跟着重画，否则列头与列错位。
+static LRESULT CALLBACK QueueListSubProc(HWND h,UINT m,WPARAM wp,LPARAM lp,
+                                         UINT_PTR idSub, DWORD_PTR ref){
+    (void)idSub;(void)ref;
+    LRESULT r=DefSubclassProc(h,m,wp,lp);
+    if(m==WM_HSCROLL || m==WM_SIZE || m==WM_MOUSEWHEEL)
+        if(g_qHeader) InvalidateRect(g_qHeader,nullptr,TRUE);
+    return r;
+}
 // 底部标签：Xftp 风格整体接管绘制。选中项蓝底白字，未选中浅灰底深字。
 static LRESULT CALLBACK TabSubProc(HWND h,UINT m,WPARAM wp,LPARAM lp,
                                    UINT_PTR idSub, DWORD_PTR ref){
     (void)idSub;(void)ref;
+    // 队列列头色带是 STATIC，真实鼠标消息可能落到标签控件上（见 qHeaderMouse 注释）：
+    // 命中色带分隔线时走同一套拖拽逻辑；不在色带上则不影响标签的点击/拖拽。
+    if(m==WM_SETCURSOR || m==WM_LBUTTONDOWN || m==WM_MOUSEMOVE || m==WM_LBUTTONUP){
+        if(qHeaderMouse(h,m,lp)) return m==WM_SETCURSOR ? TRUE : 0;
+    }
+    if(m==WM_CAPTURECHANGED) g_qhDragCol=-1;
     if(m==WM_DRAWITEM && g_qHeader && ((DRAWITEMSTRUCT*)lp)->hwndItem==g_qHeader){
-        // 队列列头：#E5E8EF 底、#D3DCE6 下边线、列间 1px #E5E5E5（上下留 4px）。
+        // 队列列头：#E5E8EF 底、#D3DCE6 下边线、列间 1px 竖线（th.qHeaderSep）。
         DRAWITEMSTRUCT* ds=(DRAWITEMSTRUCT*)lp;
         HDC dc=ds->hDC; RECT rc=ds->rcItem;
         const ThemePal& th=ThemeCol();
         HBRUSH b=CreateSolidBrush(th.qHeader); FillRect(dc,&rc,b); DeleteObject(b);
-        int x=rc.left;
+        int x=rc.left-queueScrollX();     // 色带跟随列表的横向滚动
         for(int i=0;i<g_colWCount[CLW_QUEUE];++i){
             LVCOLUMNW col{}; col.mask=LVCF_WIDTH|LVCF_TEXT;
             wchar_t buf[64]{0}; col.pszText=buf; col.cchTextMax=64;
             if(!ListView_GetColumn(g_queue,i,&col)) break;
             int w=col.cx;
             if(i>0){
-                RECT sep{x-1,rc.top+DPI(4),x,rc.bottom-DPI(4)};
-                HBRUSH sb=CreateSolidBrush(RGB(0xE5,0xE5,0xE5));
+                // Xftp 列头有清晰的列间竖线并贯穿整条色带；原先用的 #E5E5E5 与底色
+                // #E5E8EF 几乎同色，看不出分隔线，也就没法知道哪里可以拖。
+                RECT sep{x-1,rc.top,x,rc.bottom-1};
+                HBRUSH sb=CreateSolidBrush(th.qHeaderSep);
                 FillRect(dc,&sep,sb); DeleteObject(sb);
             }
             RECT tr{x+DPI(6),rc.top,x+w,rc.bottom};
@@ -5445,7 +6613,7 @@ static LRESULT CALLBACK TabSubProc(HWND h,UINT m,WPARAM wp,LPARAM lp,
                 SetBkMode(dc,TRANSPARENT);
                 SetTextColor(dc,sel?botSelText:th.tabText);
                 // 不做右移留位、不画 ×（Xftp 底部标签没有关闭按钮）
-                DrawTextW(dc,txt,-1,&trc,DT_SINGLELINE|DT_LEFT|DT_VCENTER|DT_END_ELLIPSIS);
+                DrawTextW(dc,txt,-1,&trc,DT_SINGLELINE|DT_CENTER|DT_VCENTER|DT_END_ELLIPSIS);
                 // 未选中标签右侧 1px 分隔（Xftp 两个标签之间有一条浅灰竖线）
                 if(!sel){ RECT sp{trc.right-1,DPI(3),trc.right,stripH-DPI(3)};
                     HBRUSH sb=CreateSolidBrush(th.sep); FillRect(dc,&sp,sb); DeleteObject(sb); }
@@ -5577,6 +6745,8 @@ static LRESULT CALLBACK TabSubProc(HWND h,UINT m,WPARAM wp,LPARAM lp,
 // 列表 1px 扁平自绘边框：在非客户区描一圈浅灰外框，替代厚重的 3D/静态边框。
 // I-08: also starts an internal pane-to-pane drag (press + threshold move).
 static void beginPaneDrag(HWND list);   // defined in dragdrop.inc
+static void routePaneDrop(HWND hwnd,int srcPane,int dstPane,
+                          const std::vector<std::string>& names); // defined in dragdrop.inc
 static bool g_dragArmed=false;          // mouse pressed on a pane, drag not started yet
 static POINT g_dragStart{0,0};          // client point where the press happened
 static const int kDragThreshold=6;      // px of movement before a drag begins
@@ -5585,8 +6755,8 @@ static LRESULT CALLBACK ListEdgeProc(HWND h,UINT m,WPARAM wp,LPARAM lp,
     (void)idSub;(void)ref;
     // Xftp 悬停行：记录鼠标下的行，仅当行号变化时重绘（避免每帧刷新）。
     if(m==WM_MOUSEMOVE){
-        // 诊断：无条件整块失效，确认悬停是否触发重绘。
-        InvalidateRect(h,nullptr,FALSE);
+        // P-: the diagnostic unconditional InvalidateRect made every mouse move
+        // repaint the entire table. Only invalidate when the hovered row changes.
         // 每次进入控件后请求一次 MOUSELEAVE，否则鼠标移出时悬停行不会复位。
         if(!g_listTracking){
             TRACKMOUSEEVENT tme{sizeof(tme),TME_LEAVE,h,0};
@@ -5681,7 +6851,8 @@ static LRESULT CALLBACK SessTitleProc(HWND h,UINT m,WPARAM wp,LPARAM lp,
         const ThemePal& th=ThemeCol();
         // Xftp 1:1 实测：Session Manager 标题行底色 253，比窗口 240 灰略亮，
         // 与下方纯白搜索行之间是一条 1px 240 灰分隔线。
-        FillRect(dc,&rc,CreateSolidBrush(g_theme==1?th.panelBg:RGB(253,253,253)));
+        HBRUSH hdrBg=CreateSolidBrush(g_theme==1?th.panelBg:RGB(253,253,253));
+        FillRect(dc,&rc,hdrBg); DeleteObject(hdrBg);   // M-: no GDI brush leak
         HPEN pen=CreatePen(PS_SOLID,1,g_theme==1?th.sep:RGB(240,240,240));
         HGDIOBJ old=SelectObject(dc,pen);
         MoveToEx(dc,0,rc.bottom-1,nullptr); LineTo(dc,rc.right,rc.bottom-1);
@@ -5795,13 +6966,14 @@ static void DrawQcBtn(LPDRAWITEMSTRUCT ds){
     RECT trc=rc; DrawTextW(dc,txt,-1,&trc,DT_SINGLELINE|DT_CENTER|DT_VCENTER);
 }
 // S-09: tab bar support (defined in s09_tabs.inc, included after interact/dragdrop).
-static HWND g_tabBar=nullptr;
+static HWND g_tabBar=nullptr;   // left-pane tab bar
+HWND g_tabBarR=nullptr;         // right-pane tab bar (extern in s09_tabs.inc)
 // Xftp 标签栏底部横线：左侧文件面板标签区为 4px #46A7ED，右侧为灰色 #A0A6AA。
 // 分界点由 doLayout 写入（窗口客户区 x 坐标）。
 static int g_tabRuleSplit=-1;
 static int tabBarHeight();
 static void tabBarCreate(HWND hwnd);
-static void tabBarLayout(HWND hwnd,int y,int h,int sx);
+static void tabBarLayout(HWND hwnd,int y,int h,int x,int w,int which);
 #include "layout_ui.inc"
 
 // Compute "文件: N 文件夹: M" + total size for a directory listing, then paint it
@@ -5852,23 +7024,45 @@ static std::string remoteJoin(const std::string& dir,const std::string& name){
 // Register a new transfer task and add a row to the queue pane. Returns task id.
 static int queueAdd(HWND hwnd,XferDir dir,const std::string& name,
                     const std::string& local,const std::string& remote,
-                    unsigned long long total,int parentId,bool isDir){
+                    unsigned long long total,int parentId,bool isDir,unsigned long long remoteMtime,
+                    unsigned long long ownerTabId){
     XferTask t; t.id=g_nextTaskId++; t.name=name; t.local=local; t.remote=remote;
-    t.dir=dir; t.state=XS_QUEUED; t.total=total; t.done=0;
+    t.dir=dir; t.state=XS_QUEUED; t.total=total; t.done=0; t.remoteMtime=remoteMtime;
     t.parentId=parentId; t.isDir=isDir;
-    // T-14: indent = parent task's indent + 1 (top-level rows have indent 0).
-    t.indent=0;
-    if(parentId){
-        auto pit=g_tasks.find(parentId);
-        t.indent=(pit!=g_tasks.end())?(pit->second.indent+1):1;
-    }
     WaitForSingleObject(g_qMutex,INFINITE);
+    if(parentId){ auto pt=g_tasks.find(parentId); if(pt!=g_tasks.end()){
+        t.tabId=pt->second.tabId; t.indent=pt->second.indent+1;
+        t.connGeneration=pt->second.connGeneration;
+    }}
+    // Pane-aware owner: the remote side of the transfer owns the task, never
+    // implicitly "whatever tab happens to be focused".
+    if(!t.tabId) t.tabId=ownerTabId ? ownerTabId : currentTabId();
+    if(!t.connGeneration){
+        for(auto& tp:g_tabs) if(tp->id==t.tabId){ t.connGeneration=tp->connGeneration; break; }
+    }
     g_tasks[t.id]=t; g_order.push_back(t.id);
     // P-06: register this task against its parent's pending counter so parent
-    // aggregation is O(1) instead of scanning the whole map.
+    // aggregation is O(1) instead of scanning the whole map. If a late child
+    // reactivates a directory that had already been settled with its own
+    // parent, restore each ancestor's outstanding-child count as well.
     if(parentId){
         auto pit=g_tasks.find(parentId);
         if(pit!=g_tasks.end()) pit->second.pendingChildren++;
+        int cur=parentId;
+        while(cur>0){
+            auto qit=g_tasks.find(cur);
+            if(qit==g_tasks.end()) break;
+            XferTask& q=qit->second;
+            bool wasTerminal=(q.state==XS_DONE || q.state==XS_ERROR);
+            if(!wasTerminal) break;
+            q.state=XS_ACTIVE; q.finishPosted=false;
+            if(q.parentId>0 && q.parentSettledGeneration==q.generation){
+                q.parentSettledGeneration=-1;
+                auto gp=g_tasks.find(q.parentId);
+                if(gp!=g_tasks.end()) gp->second.pendingChildren++;
+                cur=q.parentId;
+            } else break;
+        }
     }
     ReleaseMutex(g_qMutex);
     // add row (7 columns per Xftp 8 original: name/status/progress/size/local/dir/remote)
@@ -5886,55 +7080,204 @@ static int queueAdd(HWND hwnd,XferDir dir,const std::string& name,
     return t.id;
 }
 // Update the Progress sub-item with a text progress bar. Caller must already hold g_qMutex.
+static void updateTaskRow(int id){
+    auto it=g_tasks.find(id); if(it==g_tasks.end()) return;
+    XferTask& t=it->second; int row=t.queueRow; if(row<0) return;
+    const char* st=t.state==XS_DONE?L(S_QSTATE_DONE):(t.state==XS_ERROR?L(S_QSTATE_ERROR):
+                   (t.state==XS_ACTIVE?L(S_QSTATE_ACTIVE):L(S_QSTATE_QUEUED)));
+    char sb[160];
+    if(t.isDir && t.state!=XS_DONE && t.state!=XS_ERROR)
+        sprintf(sb,"%s  %d item(s) remaining",st,t.pendingChildren);
+    else
+        sprintf(sb,"%s  %s / %s",st,fmtSize(t.done).c_str(),t.total?fmtSize(t.total).c_str():"?");
+    LvSetUtf8(g_queue,row,3,sb);
+    LvSetUtf8(g_queue,row,2,fmtPct(t));
+    LvSetUtf8(g_queue,row,QCOL_REASON,t.reason);
+    queueUpdateBar(id);
+}
+// Called with g_qMutex held. A directory can finish only once its scan has
+// posted every child and all direct children have reached a terminal state.
+static void maybeFinishDirectoryTask(int pid,int generation){
+    int guard=0;
+    bool first=true;
+    while(pid>0 && guard++<128){
+        auto pit=g_tasks.find(pid); if(pit==g_tasks.end()) return;
+        // generation identifies the attempt that triggered this aggregation;
+        // ancestors intentionally have independent attempt counters.
+        if(first && generation && pit->second.generation!=generation) return;
+        first=false;
+        if(!pit->second.isDir || !pit->second.scanDone || pit->second.pendingScans>0 ||
+           pit->second.pendingChildren>0) return;
+        XferState final=pit->second.aggregateError?XS_ERROR:XS_DONE;
+        if(pit->second.state!=final || !pit->second.finishPosted){
+            pit->second.state=final;
+            if(final==XS_DONE) pit->second.done=pit->second.total?pit->second.total:pit->second.done;
+            pit->second.finishPosted=true;
+            updateTaskRow(pid);
+            // UI-side completion effects (sound/open-with/autorun) are driven
+            // by the same QSTATE path as ordinary tasks.
+            QStateMsg* qm=new QStateMsg{pid,final,true,pit->second.generation};
+            if(!PostMessage(g_mainHwnd,WM_APP_QSTATE,0,(LPARAM)qm)) delete qm;
+        }
+        int next=pit->second.parentId;
+        if(next && pit->second.parentSettledGeneration!=pit->second.generation){
+            pit->second.parentSettledGeneration=pit->second.generation;
+            auto par=g_tasks.find(next);
+            if(par!=g_tasks.end()){
+                if(final==XS_ERROR) par->second.aggregateError=true;
+                if(par->second.pendingChildren>0) par->second.pendingChildren--;
+            }
+        }
+        pid=next;
+    }
+}
 static void queueUpdateBar(int taskId){
     auto it=g_tasks.find(taskId);
     if(it==g_tasks.end()) return;
     XferTask& t=it->second;
     int row=t.queueRow; if(row<0) return;
-    int pos=0;
-    if(t.state==XS_DONE) pos=100;
-    else if(t.state==XS_ERROR) pos=0;
-    else if(t.total>0){ pos=(int)(t.done*100/t.total); if(pos>100)pos=100; }
-    // Text progress bar (safe: plain text draw, no owner-draw / embedded controls)
-    int filled=pos/10; if(filled>10)filled=10;
-    std::string bar="[";
-    for(int k=0;k<10;k++) bar += (k<filled)?'#':'.';
-    bar+="] ";
-    if(t.state==XS_ERROR) bar+=L(S_QSTATE_ERROR);
-    else { char pb[16]; sprintf(pb,"%d%%",pos); bar+=pb; }
-    LvSetUtf8(g_queue,row,QCOL_PROGRESS,bar);
+    // 进度列只显示百分比（无进度时显示状态词），不再画 [####....] 文本条。
+    LvSetUtf8(g_queue,row,QCOL_PROGRESS,fmtPct(t));
 }
 // I-07: recursively upload a local directory tree to the remote side.
 // For every subdirectory we enqueue WC_MKDIR (remote), and for every file
 // WC_UPLOAD with the relative path preserved, so the remote tree mirrors local.
-static int enqueueDirUpload(HWND hwnd,const std::string& localDir,const std::string& remoteDir,int parentId=0){
+static int enqueueDirUpload(HWND hwnd,const std::string& localDir,const std::string& remoteDir,int parentId=0,int port=0){
+    // Pane-aware: 0 means "use the active tab's legacy port".
+    const int uport=port?port:g_port;
     // T-14: directory transfer tree. parentId is the id of the enclosing
     // directory task (0 at the top of a directory upload). A subdirectory is
     // represented by its own parent task row; files hang off it via parentId.
     int queued=0;
     std::wstring wdir=utf8ToWide(localDir), pat=wdir+L"\\*";
     WIN32_FIND_DATAW fd; HANDLE h=FindFirstFileW(pat.c_str(),&fd);
-    if(h==INVALID_HANDLE_VALUE) return 0;
+    if(h==INVALID_HANDLE_VALUE){
+        if(parentId>0){
+            WaitForSingleObject(g_qMutex,INFINITE);
+            auto pit=g_tasks.find(parentId);
+            if(pit!=g_tasks.end()){
+                pit->second.scanDone=true; pit->second.aggregateError=true;
+                maybeFinishDirectoryTask(parentId);
+            }
+            ReleaseMutex(g_qMutex);
+        }
+        return 0;
+    }
     do{
         std::string name=wideToUtf8(fd.cFileName); if(name=="."||name=="..") continue;
         bool isDir=(fd.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)!=0;
         std::string local=localDir+R"(\)"+name;
         std::string remote=remoteJoin(remoteDir,name);
         if(isDir){
-            enqueue(WC_MKDIR,remote); ++queued;
             // T-14: the subdirectory is itself a parent task row (indent 1).
             int subTask=queueAdd(hwnd,XD_UP,name,local,remote,0,parentId,true);
-            queued+=enqueueDirUpload(hwnd,local,remote,subTask);
+            unsigned long long ownerTab=0;
+            { WaitForSingleObject(g_qMutex,INFINITE); auto it=g_tasks.find(subTask);
+              if(it!=g_tasks.end()) ownerTab=it->second.tabId; ReleaseMutex(g_qMutex); }
+            enqueue(WC_MKDIR,remote,"","",uport,0,false,ownerTab); ++queued;
+            queued+=enqueueDirUpload(hwnd,local,remote,subTask,uport);
         } else {
             unsigned long long total=((unsigned long long)fd.nFileSizeHigh<<32)|fd.nFileSizeLow;
             int tid=queueAdd(hwnd,XD_UP,name,local,remote,total,parentId,false);
-            enqueue(WC_UPLOAD,local,remote,name,g_port,tid);
+            enqueue(WC_UPLOAD,local,remote,name,uport,tid);
             ++queued;
         }
     }while(FindNextFileW(h,&fd));
     FindClose(h);
+    if(parentId>0){
+        WaitForSingleObject(g_qMutex,INFINITE);
+        auto pit=g_tasks.find(parentId);
+        if(pit!=g_tasks.end()) pit->second.scanDone=true;
+        maybeFinishDirectoryTask(parentId);
+        ReleaseMutex(g_qMutex);
+    }
     return queued;
 }
+// ---- Pane-aware transfer helpers (Xftp dual-pane docking) ----
+// A physical pane (left=0 / right=1) shows a docked tab. That tab may be the
+// local desktop (isLocal) or a remote connection. Transfers must be decided
+// by what each pane actually displays, not by "left=local, right=remote":
+//   local->remote = upload, remote->local = download,
+//   remote->remote = FXP (server-to-server), local->local = disk copy.
+static int  paneOf(HWND lv){ return lv==g_remList ? 1 : 0; }
+// Stable tab id -> current docking pane. Used by drops so a tab that was moved
+// to the other side is still attributed correctly.
+static int  paneOfTabId(unsigned long long id){
+    int idx=tabIndexById(id);
+    return idx>=0 ? g_tabs[idx]->pane : -1;
+}
+// Window hit-test for Explorer drops: map a window (or child) to its pane.
+static int  paneOfHwnd(HWND hwnd){
+    if(!hwnd) return -1;
+    if(hwnd==g_locList || IsChild(g_locList,hwnd)) return 0;
+    if(hwnd==g_remList || IsChild(g_remList,hwnd)) return 1;
+    if(hwnd==g_tabBar || IsChild(g_tabBar,hwnd)) return 0;
+    if(g_tabBarR && (hwnd==g_tabBarR || IsChild(g_tabBarR,hwnd))) return 1;
+    return -1;
+}
+static int  paneTabIdx(int pane){ return pane==1 ? g_rightPaneTab : g_leftPaneTab; }
+static TabCtx* paneCtx(int pane){
+    int t=paneTabIdx(pane);
+    return (t>=0 && t<(int)g_tabs.size()) ? g_tabs[t].get() : nullptr;
+}
+// Does the physical pane show the LOCAL side? A pane with no tab, or a tab
+// whose isLocal flag is false, is remote.
+static bool paneIsLocal(int pane){ TabCtx* c=paneCtx(pane); return c && c->isLocal; }
+static bool paneHasTab(int pane){ return paneCtx(pane)!=nullptr; }
+// Xftp: the right pane is completely blank until a session tab is docked there.
+// Hide every right-pane child (tab strip, address bar, buttons, list) so no
+// empty path box or column headers leak into that area.
+static void applyRightPaneVisibility(){
+    bool show=paneHasTab(1);
+    int cmd=show?SW_SHOW:SW_HIDE;
+    for(HWND h : {g_tabBarR,g_remPath,g_remUp,g_remRefresh,g_remHist,
+                  g_remBackBtn,g_remFwdBtn,g_remList}) if(h) ShowWindow(h,cmd);
+    if(g_addrBandFullRect.bottom>g_addrBandFullRect.top){
+        g_addrBandRect = show ? g_addrBandFullRect
+            : RECT{g_addrBandFullRect.left,g_addrBandFullRect.top,
+                   g_locPaneRightX,g_addrBandFullRect.bottom};
+    }
+}
+// True only when the pane shows a remote side backed by a LIVE connection.
+static bool ctxConn(const TabCtx* c){
+    if(!c || c->isLocal) return false;
+    return c->useSftp ? (c->sftp && c->sftp->connected)
+         : c->useWebdav ? (c->webdav && c->webdav->connected)
+         : (c->ftp && c->ftp->connected);
+}
+static bool paneConn(int pane){ return ctxConn(paneCtx(pane)); }
+// The directory shown by a pane, from its docked tab (never from g_activeTab).
+static std::string paneDir(int pane){
+    TabCtx* c=paneCtx(pane);
+    if(!c) return std::string();
+    return c->isLocal ? c->localDir : c->remoteDir;
+}
+static void setPaneDir(int pane,const std::string& dir){
+    TabCtx* c=paneCtx(pane);
+    if(!c) return;
+    if(c->isLocal) c->localDir=dir; else c->remoteDir=dir;
+    HWND pb=pane==1?g_remPath:g_locPath;
+    if(pb) SetWindowTextW(pb,utf8ToWide(dir).c_str());
+}
+static unsigned long long paneTabId(int pane){ TabCtx* c=paneCtx(pane); return c?c->id:0; }
+static int panePort(int pane){ TabCtx* c=paneCtx(pane); return c?c->port:21; }
+// Locate a FileInfo entry in the pane's displayed list.
+static const FileInfo* paneFileInfo(int pane,const std::string& name){
+    TabCtx* c=paneCtx(pane);
+    if(!c) return nullptr;
+    const std::vector<FileInfo>& v=c->isLocal?c->localList:c->remoteList;
+    for(size_t i=0;i<v.size();++i) if(v[i].name==name) return &v[i];
+    return nullptr;
+}
+// Refresh the tab actually docked to a physical pane. Posting the stable tab
+// id lets WM_APP_LISTING paint into that pane even when it is not focused.
+static void refreshPane(int pane){
+    TabCtx* c=paneCtx(pane);
+    if(!c) return;
+    if(c->isLocal) enqueue(WC_LIST_LOCAL,"","","",21,0,false,c->id);
+    else           enqueue(WC_LIST_REMOTE,"","","",c->port,0,false,c->id);
+}
+
 static void startUpload(HWND hwnd){
     dbgLine("startUpload", std::string("enter connected=")+(g_ftp.connected?"1":"0"));
     if(!isConn()){ MessageBoxW(hwnd, DW(DK_NO_CONN).c_str(), L"craftFtp", MB_ICONINFORMATION); return; }
@@ -5955,8 +7298,10 @@ static void startUpload(HWND hwnd){
             // files/subdirs hang off it, forming an expandable transfer tree.
             std::string remote=remoteJoin(g_remoteDir,name);
             int dirTaskId=queueAdd(hwnd,XD_UP,name,local,remote,0,0,true);
-            enqueue(WC_MKDIR,remote);
-            ++queued;
+            unsigned long long ownerTab=0;
+            { WaitForSingleObject(g_qMutex,INFINITE); auto it=g_tasks.find(dirTaskId);
+              if(it!=g_tasks.end()) ownerTab=it->second.tabId; ReleaseMutex(g_qMutex); }
+            enqueue(WC_MKDIR,remote,"","",g_port,0,false,ownerTab);
             queued+=enqueueDirUpload(hwnd,local,remote,dirTaskId);
             dbgLine("startUpload","enqueue dir recursive: "+name+" dirTask="+std::to_string(dirTaskId));
             continue;
@@ -5973,8 +7318,10 @@ static void startUpload(HWND hwnd){
     }
     if(queued) logLine("Queued "+std::to_string(queued)+" upload(s).");
 }
-static void startDownload(HWND hwnd){
-    dbgLine("startDownload","enter");
+static void startDownload(HWND hwnd, const std::string& targetDir=std::string()){
+    dbgLine("startDownload","enter targetDir="+targetDir);
+    // 目标目录：默认跟随本地窗格；「下载到默认文件夹」传入默认文件夹（桌面）。
+    const std::string base=targetDir.empty()?g_localDir:targetDir;
     if(!isConn()){ MessageBoxW(hwnd, DW(DK_NO_CONN).c_str(), L"craftFtp", MB_ICONINFORMATION); return; }
     std::vector<std::string> names=selectedNames(g_remList);
     if(names.empty()){
@@ -6011,22 +7358,55 @@ static void startDownload(HWND hwnd){
             // T-14: the folder is a parent task row (indent 0); its files hang
             // off it via the taskId carried by WC_DOWNLOAD_DIR.
             std::string remote=remoteJoin(g_remoteDir,name);
-            std::string local=g_localDir+R"(\)"+name;
+            std::string local=base+R"(\)"+name;
             int dirTaskId=queueAdd(hwnd,XD_DOWN,name,local,remote,0,0,true);
             enqueue(WC_DOWNLOAD_DIR,remote,local,"",g_port,dirTaskId);
             ++queued;
             dbgLine("startDownload","enqueue dir recursive: "+name+" dirTask="+std::to_string(dirTaskId));
             continue;
         }
-        std::string local=g_localDir+R"(\)"+name;
-        unsigned long long total=0;
-        for(size_t j=0;j<g_remoteList.size();++j) if(g_remoteList[j].name==name){ total=g_remoteList[j].size; break; }
+        std::string local=base+R"(\)"+name;
+        unsigned long long total=0, remoteMtime=0;
+        for(size_t j=0;j<g_remoteList.size();++j) if(g_remoteList[j].name==name){ total=g_remoteList[j].size; remoteMtime=g_remoteList[j].mtime; break; }
         std::string remote=remoteJoin(g_remoteDir,name);
-        int tid=queueAdd(hwnd,XD_DOWN,name,local,remote,total);
+        int tid=queueAdd(hwnd,XD_DOWN,name,local,remote,total,0,false,remoteMtime);
         enqueue(WC_DOWNLOAD,remote,local,name,g_port,tid);
         ++queued;
     }
     if(queued) logLine("Queued "+std::to_string(queued)+" download(s).");
+}
+// 双击一侧的文件：源/目标完全按该 pane 实际停靠的 tab 解析，弹窗确认后走统一路由。
+// 目录仍走「进入目录」分支，不在这里处理。
+static void dblClickTransfer(HWND hwnd, HWND lv){
+    int srcPane=paneOf(lv);
+    if(srcPane<0) return;
+    int dstPane=1-srcPane;
+    TabCtx* sc=paneCtx(srcPane);
+    TabCtx* dc=paneCtx(dstPane);
+    if(!sc||!dc) return;
+    int i=ListView_GetNextItem(lv,-1,LVNI_SELECTED);
+    if(i<0) return;
+    std::string n=LvGetUtf8(lv,i,0);
+    if(n.empty()||n=="..") return;
+    if((!sc->isLocal && !paneConn(srcPane)) || (!dc->isLocal && !paneConn(dstPane))){
+        MessageBoxW(hwnd, DW(DK_NO_CONN).c_str(), L"craftFtp", MB_ICONINFORMATION);
+        return;
+    }
+    if(!sc->isLocal){
+        const FileInfo* fi=paneFileInfo(srcPane,n);
+        if(!fi||fi->isDir) return;
+    }else{
+        std::string p=paneDir(srcPane)+R"(\)"+n;
+        DWORD a=GetFileAttributesW(utf8ToWide(p).c_str());
+        if(a!=INVALID_FILE_ATTRIBUTES && (a&FILE_ATTRIBUTE_DIRECTORY)) return;
+    }
+    char q[1024];
+    snprintf(q,sizeof(q),D(DK_DBL_XFER_Q),n.c_str());
+    if(MessageBoxW(hwnd,utf8ToWide(q).c_str(),utf8ToWide(D(DK_CONFIRM)).c_str(),
+                   MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON1)!=IDYES) return;
+    std::vector<std::string> names{n};
+    routePaneDrop(hwnd,srcPane,dstPane,names);
+    logLine("DblClick transfer: "+n);
 }
 // ---- Direct Edit (macdonald-01) ----
 // Start direct-edit: download the selected remote file to a temp file.
@@ -6082,7 +7462,8 @@ static void openWithSelected(HWND hwnd,const std::string& exePath){
         // Local file: ShellExecute with the selected program.
         std::string p=g_localDir+"\\"+n;
         SHELLEXECUTEINFOW sei{}; sei.cbSize=sizeof(sei); sei.fMask=SEE_MASK_NOCLOSEPROCESS;
-        sei.hwnd=hwnd; sei.lpVerb=L"open"; sei.lpFile=utf8ToWide(exePath).c_str();
+        std::wstring wexe=utf8ToWide(exePath);   // M-: keep the buffer alive
+        sei.hwnd=hwnd; sei.lpVerb=L"open"; sei.lpFile=wexe.c_str();
         std::wstring param=L"\""+utf8ToWide(p)+L"\"";
         sei.lpParameters=param.c_str(); sei.nShow=SW_SHOWNORMAL;
         if(ShellExecuteExW(&sei)){ if(sei.hProcess) CloseHandle(sei.hProcess); logLine("Open With: "+n+" -> "+exePath); }
@@ -6110,7 +7491,8 @@ static void openWithOnDone(int taskId,bool ok){
     if(!g_openWith.active || g_openWith.taskId!=taskId) return;
     if(ok){
         SHELLEXECUTEINFOW sei{}; sei.cbSize=sizeof(sei); sei.fMask=SEE_MASK_NOCLOSEPROCESS;
-        sei.hwnd=nullptr; sei.lpVerb=L"open"; sei.lpFile=utf8ToWide(g_openWith.exe).c_str();
+        std::wstring wexe=utf8ToWide(g_openWith.exe);   // M-: keep the buffer alive
+        sei.hwnd=nullptr; sei.lpVerb=L"open"; sei.lpFile=wexe.c_str();
         std::wstring param=L"\""+utf8ToWide(g_openWith.tmp)+L"\"";
         sei.lpParameters=param.c_str(); sei.nShow=SW_SHOWNORMAL;
         if(ShellExecuteExW(&sei)){ if(sei.hProcess) CloseHandle(sei.hProcess); logLine("Open With: "+g_openWith.name); }
@@ -6180,6 +7562,43 @@ static DWORD WINAPI editWatchThread(LPVOID){
 #include "dragdrop.inc"   // I-08: OLE drop targets + pane-to-pane drag source
 #include "s09_tabs.inc"   // S-09: in-window tab bar (tabs/groups)
 
+// ---- Xftp dual-pane docking ----
+// Render each physical pane from the tab docked to it. A pane showing a local
+// desktop tab uses that tab's local side; a pane showing a remote tab uses that
+// tab's remote side. The right pane is blank until a remote tab is docked there.
+// g_activeTab still tracks the focused pane's tab so the transfer aliases
+// (g_localDir/g_remoteDir/g_ftp, ...) keep pointing at the right connection.
+static void paneShow(HWND list, HWND path, int tabIdx){
+    if(!list && !path) return;
+    if(tabIdx<0 || tabIdx>=(int)g_tabs.size()){
+        // empty pane: clear list and path
+        if(list) ListView_DeleteAllItems(list);
+        if(path) SetWindowTextW(path,L"");
+        return;
+    }
+    TabCtx& t=*g_tabs[tabIdx];
+    const std::vector<FileInfo>& items=t.isLocal?t.localList:t.remoteList;
+    const std::string& dir=t.isLocal?t.localDir:t.remoteDir;
+    // sort by the physical pane's current column, then paint
+    int pi=paneIdx(list);
+    std::vector<FileInfo> sorted=items;
+    if(g_sortCol[pi]>=0) sortPane(list,sorted,g_sortCol[pi],g_sortAsc[pi]);
+    populateListView(list,sorted);
+    if(path) SetWindowTextW(path,utf8ToWide(dir).c_str());
+}
+static void dockPaneRefresh(){
+    applyRightPaneVisibility();
+    // 右栏停靠状态变化会改变本地面板宽度（无 tab 时本地列表占满整行），
+    // 必须走一次完整布局，否则本地列表会保留上一次的宽度（半宽或全宽）。
+    if(g_mainHwnd) doLayout(g_mainHwnd);
+    paneShow(g_locList,g_locPath,g_leftPaneTab);
+    paneShow(g_remList,g_remPath,g_rightPaneTab);
+    tabBarRefresh();
+    if(g_tabBarR) InvalidateRect(g_tabBarR,nullptr,FALSE);
+    // Showing/hiding child windows exposes a previously covered parent area.
+    InvalidateRect(g_mainHwnd,nullptr,TRUE);
+}
+
 static void aboutDlg();
 // F-07: show size / modified / attributes for the selected local or remote file.
 static void showFileProps(HWND hwnd){
@@ -6224,8 +7643,7 @@ static void setRateLimitDlg(HWND hwnd){
     int v=atoi(out);
     if(v<0) v=0; if(v>1024*1024) v=1024*1024;
     g_rateLimitKBs=v;
-    InterlockedExchange(&g_rateWindowStart,0);
-    InterlockedExchange(&g_rateWindowBytes,0);
+    { std::lock_guard<std::mutex> lk(g_rateMu); g_rateWindowStart=0; g_rateWindowBytes=0; }
     saveAppSettings();
     logLine("Rate limit set: "+std::to_string(v)+" KB/s"+(v?std::string(" (0=unlimited)"):std::string(" (unlimited)")));
 }
@@ -6349,14 +7767,42 @@ static void handleMenuCmd(HWND hwnd,int id){
             int i=sessionSelIndex();
             if(i>=0&&(size_t)i<g_sessions.size()){
                 std::string name=g_sessions[i].name;
-                std::wstring q=DW(DK_DEL_SITE_Q)+L" \""+utf8ToWide(name)+L"\"?";
+                std::wstring q=DW(DK_DEL_SITE_Q)+L" \""+utf8ToWide(name)+L"\"";
+                // Warn when the session is the last one in its folder: Xftp keeps
+                // empty folders visible, so deleting it makes the group vanish too.
                 if(MessageBoxW(hwnd,q.c_str(),DW(DK_CONFIRM).c_str(),MB_YESNO|MB_ICONQUESTION)==IDYES){
+                    std::string folder=g_sessions[i].folder;
                     g_sessions.erase(g_sessions.begin()+i);
                     saveSessions();
                     refreshSessionList(i-1);
                     logLine("Deleted site: "+name);
                 }
+                break; }
+            // Folder node: deleting a group removes its folder definition and
+            // every session inside it (including nested sub-folders). Without
+            // this branch the menu item is visible but does nothing at all.
+            HTREEITEM caret=(HTREEITEM)SendMessageW(g_sess,TVM_GETNEXTITEM,TVGN_CARET,0);
+            int fi=sessionFolderIndex(caret);
+            if(fi<0||fi>=(int)g_folders.size()) break;
+            std::string fname=g_folders[fi].name;
+            std::string prefix=fname; if(!prefix.empty()&&prefix.back()=='\\') prefix.pop_back();
+            int kids=0;
+            for(const auto& s:g_sessions){
+                if(s.folder==fname || (!prefix.empty()&&s.folder.rfind(prefix+"\\",0)==0)) ++kids;
             }
+            std::wstring q=L"删除分组 \""+utf8ToWide(fname)+L"\"";
+            if(kids) q+=L"（含 "+std::to_wstring(kids)+L" 个会话）";
+            q+=L"？";
+            if(MessageBoxW(hwnd,q.c_str(),DW(DK_CONFIRM).c_str(),MB_YESNO|MB_ICONQUESTION)!=IDYES) break;
+            g_sessions.erase(std::remove_if(g_sessions.begin(),g_sessions.end(),[&](const Session& s){
+                return s.folder==fname || (!prefix.empty()&&s.folder.rfind(prefix+"\\",0)==0);
+            }),g_sessions.end());
+            g_folders.erase(std::remove_if(g_folders.begin(),g_folders.end(),[&](const FolderAttr& f){
+                return f.name==fname || (!prefix.empty()&&f.name.rfind(prefix+"\\",0)==0);
+            }),g_folders.end());
+            saveSessions();
+            refreshSessionList(-1);
+            logLine("Deleted folder: "+fname+" ("+std::to_string(kids)+" sessions)");
             break; }
         case IDM_SITE_COPY: {   // G-09: duplicate the selected session
             int i=sessionSelIndex();
@@ -6527,6 +7973,8 @@ static void handleMenuCmd(HWND hwnd,int id){
         case IDM_Q_RETRY: retryFailedTasks(hwnd); break;
         case IDM_UPLOAD: startUpload(hwnd); break;
         case IDM_DOWNLOAD: startDownload(hwnd); break;
+        // 「下载到默认文件夹」：不跟随本地窗格，直接下到默认文件夹（桌面）。
+        case IDM_CTX_DOWNLOADDEF: startDownload(hwnd, g_defaultLocalDir); break;
         case IDM_REFRESH: if(isConn()) enqueue(WC_LIST_REMOTE); refreshLocal(); break;
         case IDM_MKDIR: {
             if(!isConn()){ MessageBoxW(hwnd, DW(DK_NO_CONN).c_str(), L"craftFtp", MB_ICONINFORMATION); break; }
@@ -6660,6 +8108,7 @@ static void handleMenuCmd(HWND hwnd,int id){
                 LvSetUtf8(g_queue,r,QCOL_LOCAL,t.local);
                 LvSetUtf8(g_queue,r,QCOL_DIR,t.dir==XD_UP?"<--":"-->");
                 LvSetUtf8(g_queue,r,QCOL_REMOTE,t.remote);
+                LvSetUtf8(g_queue,r,QCOL_REASON,t.reason);
                 t.queueRow=r;
                 ++row;
             }
@@ -6714,7 +8163,16 @@ static void handleMenuCmd(HWND hwnd,int id){
         case IDM_COMPARE:  // G-12 目录比较（纯对比，不执行同步）
             showFolderSync(hwnd, true);
             break;
-        case IDM_XSHELL_IMPORT:   // F-08 导入 Xshell 会话
+        case IDM_XSHELL_IMPORT:   // F-08 导入 Xshell 会话（批量扫描目录）
+            importXshellSessions(hwnd);
+            break;
+        case IDM_FILE_IMPORT:     // 文件→导入会话：文件对话框（.xsh/.xh/.xts）
+            importSessionFileDlg(hwnd);
+            break;
+        case IDM_FILE_EXPORT:     // 文件→导出会话：每个会话一个 .xsh
+            exportSessionsAsXsh(hwnd);
+            break;
+        case IDM_FILE_THIRDIMPORT:// 文件→第三方导入：扫描 Xshell 会话目录
             importXshellSessions(hwnd);
             break;
         case IDM_SHELL_INSTALL:   // F-08 启用资源管理器右键上传
@@ -7072,6 +8530,7 @@ static LRESULT CALLBACK WndProcInner(HWND hwnd,UINT m,WPARAM wp,LPARAM lp){
              g_thumbHwnd=hwnd;      // P-02: background thumbnails post to this window
              buildLayout(hwnd);
              doLayout(hwnd); refreshLocal();
+             dockPaneRefresh();       // Xftp: right pane starts blank until a session tab docks
             rebuildThemeBrushes();   // L-09: 初始化系统控件背景刷（按加载的主题）
             ApplyThumbMode();        // F-03: 按加载的缩略图设置选择 ImageList
             DragAcceptFiles(hwnd,TRUE);  // enable file drag-and-drop onto the window
@@ -7100,15 +8559,53 @@ static LRESULT CALLBACK WndProcInner(HWND hwnd,UINT m,WPARAM wp,LPARAM lp){
             SetTimer(hwnd,2,120,nullptr);    // T-08 conflict-prompt poll
             return 0;
         case WM_TIMER:
+            if(g_testDirRetry && wp==kTestDirRetryTimer){ testDirRetryTick(hwnd); return 0; } // TEMP TEST HOOK
+            if(wp==4){   // P-: one listing refresh per completed-transfer burst
+                KillTimer(hwnd,4); g_listRefreshPending=false;
+                // Refresh the tab docked to each physical pane, not just the
+                // focused tab. Stable tab ids keep listings in their own pane.
+                refreshPane(0); refreshPane(1);
+                return 0;
+            }
             if(wp==1){ keepAliveTick(); schedCheckTick(); return 0; }   // I-14: 1s tick also checks the scheduled start
             if(wp==2){
-                // T-08: the worker raised a destination-conflict prompt.
+                // T-08 / H-07: a modal dialog re-enters the message loop. Serialize
+                // prompts and drain every queued request so none is left waiting.
                 if(WaitForSingleObject(g_cflReqReady,0)==WAIT_OBJECT_0){
-                    askConflictUI(hwnd);
+                    if(InterlockedCompareExchange(&g_cflUiBusy,1,0)==0){
+                        for(;;){
+                            askConflictUI(hwnd);
+                            WaitForSingleObject(g_cflMutex,INFINITE);
+                            bool more=!g_cflPending.empty();
+                            ReleaseMutex(g_cflMutex);
+                            if(!more) break;
+                            WaitForSingleObject(g_cflReqReady,0);  // drain wakeup
+                        }
+                        InterlockedExchange(&g_cflUiBusy,0);
+                    } else {
+                        SetEvent(g_cflReqReady);  // active pump will take it
+                    }
                 }
                 // S-06: the worker raised an unknown-host-key prompt.
                 if(WaitForSingleObject(g_hkReqReady,0)==WAIT_OBJECT_0){
-                    askHostKeyUI(hwnd);
+                    for(;;){
+                        askHostKeyUI(hwnd);
+                        WaitForSingleObject(g_hkMutex,INFINITE);
+                        bool more=!g_hkPending.empty();
+                        ReleaseMutex(g_hkMutex);
+                        if(!more) break;
+                    }
+                }
+                // MFA: worker is blocked inside libssh2's keyboard-interactive
+                // callback; collect the answers on the UI thread.
+                if(WaitForSingleObject(g_mfaReqReady,0)==WAIT_OBJECT_0){
+                    for(;;){
+                        askMfaUI(hwnd);
+                        WaitForSingleObject(g_mfaMutex,INFINITE);
+                        bool more=!g_mfaPending.empty();
+                        ReleaseMutex(g_mfaMutex);
+                        if(!more) break;
+                    }
                 }
                 return 0;
             }
@@ -7385,10 +8882,9 @@ static LRESULT CALLBACK WndProcInner(HWND hwnd,UINT m,WPARAM wp,LPARAM lp){
                 }
                 if(nm->code==NM_DBLCLK){
                     int idx=sessionSelIndex();
-                    // S-09: if the current tab is free (not connected), connect
-                    // in it; otherwise open a NEW tab for this session.
-                    if(!isConn()) sessionConnect(idx);
-                    else tabNewFromSession(idx);
+                    // S-09: every session opens in its OWN tab named after the
+                    // session; the default「桌面」tab stays untouched (Xftp 1:1).
+                    if(idx>=0) tabNewFromSession(idx);
                     return 0;
                 }
                 if(nm->code==TVN_BEGINDRAG){   // G-09: start a session drag
@@ -7621,10 +9117,8 @@ static LRESULT CALLBACK WndProcInner(HWND hwnd,UINT m,WPARAM wp,LPARAM lp){
                     if((a!=INVALID_FILE_ATTRIBUTES) && (a&FILE_ATTRIBUTE_DIRECTORY)){
                         g_localDir=p; SetWindowTextW(g_locPath,utf8ToWide(p).c_str()); refreshLocal();
                     } else {
-                        // 用 Wide 版打开，避免中文/空格路径在 ShellExecuteA 下失败。
-                        std::wstring wdir=utf8ToWide(g_localDir);
-                        ShellExecuteW(hwnd,L"open",wp.c_str(),nullptr,wdir.c_str(),SW_SHOWNORMAL);
-                        logLine("Open local: "+n);
+                        // 双击文件=传输到对侧当前目录（弹窗确认），不再本地打开。
+                        dblClickTransfer(hwnd, g_locList);
                     }
                 }
                 return 0;
@@ -7634,8 +9128,12 @@ static LRESULT CALLBACK WndProcInner(HWND hwnd,UINT m,WPARAM wp,LPARAM lp){
                 { std::string n0=(i>=0)?LvGetUtf8(g_remList,i,0):std::string("<none>");
                   dbgLine("remDbl",std::string("idx=")+std::to_string(i)+" name="+n0); }
                 if(i>=0){ std::string n=LvGetUtf8(g_remList,i,0);
-                    FileInfo fi; parseListLine(n,fi);
-                    if(fi.isDir){ g_remoteDir=remoteJoin(g_remoteDir,n); SetWindowTextW(g_remPath,utf8ToWide(g_remoteDir).c_str()); enqueue(WC_LIST_REMOTE); }
+                    // M-: never re-parse a bare filename as a LIST line —
+                    // "data.txt" starts with 'd' and was treated as a directory.
+                    bool isDir=false;
+                    for(const auto& f:g_remoteList) if(f.name==n){ isDir=f.isDir; break; }
+                    if(isDir){ g_remoteDir=remoteJoin(g_remoteDir,n); SetWindowTextW(g_remPath,utf8ToWide(g_remoteDir).c_str()); enqueue(WC_LIST_REMOTE); }
+                    else { dblClickTransfer(hwnd, g_remList); }
                 }
                 return 0;
             }
@@ -7741,26 +9239,53 @@ static LRESULT CALLBACK WndProcInner(HWND hwnd,UINT m,WPARAM wp,LPARAM lp){
             }
             return 0;
         }
+        case WM_APP_AUTOFAIL:
+            g_exitCode=1;
+            if(g_autorunExit) PostMessage(hwnd,WM_CLOSE,0,0);
+            return 0;
+        case WM_APP_CONNFAIL: {
+            std::string* s=(std::string*)lp;
+            if(s){
+                MessageBoxW(hwnd,utf8ToWide(*s).c_str(),L"craftFtp",MB_ICONERROR);
+                delete s;
+            }
+            return 0;
+        }
+        case WM_APP_AUTOUPLOAD: {
+            // M-: scripted --upload enqueues from the worker were marshalled here.
+            auto* port=(int*)lp;
+            if(port){ i12MaybeAutoUpload(hwnd,*port); delete port; }
+            return 0;
+        }
         case WM_APP_LISTING: {
-            // S-09: wp encodes (tabIdx<<1)|side. The worker updated that tab's
-            // cached list; if the user has since switched tabs, leave the panes
-            // alone (they show the now-active tab) — the cache is already current
-            // and tabSwitchTo will repaint it when the user comes back.
-            int tab=(int)(wp>>1), side=(int)(wp&1);
-            if(tab!=g_activeTab) return 0;
-            // Left segment: "<Local|Remote>: <path> (<n> items)"; right segment:
-            // "文件: N 文件夹: M | <total size>" (Xftp-style directory statistics).
+            // H-08: the results are posted from the worker as a heap vector;
+            // swap them into the tab cache on the UI thread only.
+            unsigned long long tabId=(unsigned long long)wp>>1;
+            int side=(int)(wp&1), tab=tabIndexById(tabId);
+            auto* posted=(std::vector<FileInfo>*)lp;
+            if(tab>=0 && posted){
+                if(side==1) g_tabs[tab]->remoteList.swap(*posted);
+                else        g_tabs[tab]->localList.swap(*posted);
+            }
+            delete posted;
+            // If the user switched tabs or closed the source, never paint into
+            // the newly active session's panes.
+            if(tab<0 || tab!=g_activeTab) return 0;
+            // Xftp dual-pane: paint the listing into the physical pane the active
+            // tab is docked to. A remote tab docked left shows its remote list in
+            // the LEFT ListView; the old code always used side (remote=>right).
+            int dock=g_tabs[tab]->pane;
+            HWND targetList=dock?g_remList:g_locList;
+            std::vector<FileInfo>& data=side?g_remoteList:g_localList;
+            { int pi=paneIdx(targetList); if(g_sortCol[pi]>=0) sortPane(targetList,data,g_sortCol[pi],g_sortAsc[pi]); }
+            populateListView(targetList,data);
             if(side==1){
-                populateListView(g_remList,g_remoteList);
                 // 缓存本次列出的目录内容，供路径栏下拉取「同级」目录。
                 { std::string d=g_remoteDir; if(d.empty()) d="/";
                   while(d.size()>1 && d[d.size()-1]=='/') d.erase(d.size()-1);
                   g_remoteListCache[d]=g_remoteList; }
-                updateStatus(g_status,"",g_remoteList);
-            } else {
-                populateListView(g_locList,g_localList);
-                updateStatus(g_status,"",g_localList);
             }
+            updateStatus(g_status,"",data);
             return 0;
         }
         case WM_APP_QPROG: { // worker -> progress of the active task
@@ -7783,66 +9308,89 @@ static LRESULT CALLBACK WndProcInner(HWND hwnd,UINT m,WPARAM wp,LPARAM lp){
             InvalidateRect(g_queue,nullptr,FALSE);
             delete p; return 0; }
         case WM_APP_QSTATE: { // worker -> state change (active/done/error)
-            struct S{int id;XferState st;};
-            S* s=(S*)lp;
+            QStateMsg* s=(QStateMsg*)lp;
             WaitForSingleObject(g_qMutex,INFINITE);
             auto it=g_tasks.find(s->id);
-            if(it!=g_tasks.end()){
-                it->second.state=s->st;
-                if(s->st==XS_DONE){ it->second.done=it->second.total?it->second.total:it->second.done; }
-                int row=it->second.queueRow;
-                const char* st = s->st==XS_DONE?L(S_QSTATE_DONE):(s->st==XS_ERROR?L(S_QSTATE_ERROR):L(S_QSTATE_ACTIVE));
-                char sb[128]; sprintf(sb,"%s  %s / %s",st,fmtSize(it->second.done).c_str(),
-                    it->second.total?fmtSize(it->second.total).c_str():"?");
-                LvSetUtf8(g_queue,row,3,sb);
-                LvSetUtf8(g_queue,row,2,fmtPct(it->second));
-                queueUpdateBar(s->id);
-                // T-14: when a child file task reaches a terminal state, check
-                // whether its directory parent is fully done and reflect it.
-                // The check cascades upward: once a parent becomes DONE, its own
-                // parent is re-evaluated, so nested directory trees aggregate at
-                // every level up to the top-level directory task.
-                if(s->id!=0 && it->second.parentId!=0 && (s->st==XS_DONE||s->st==XS_ERROR)){
-                    int pid=it->second.parentId;
-                    int guard=0;
-                    while(pid!=0 && guard++<32){
-                        auto pit=g_tasks.find(pid);
-                        if(pit==g_tasks.end()) break;
-                        // P-06: decrement the parent's pending counter; when it
-                        // reaches 0 every child is terminal, so aggregate now.
-                        if(pit->second.pendingChildren>0) pit->second.pendingChildren--;
-                        bool allDone = (pit->second.pendingChildren<=0);
-                        if(allDone){
-                            pit->second.state=XS_DONE;
-                            int prow=pit->second.queueRow;
-                            if(prow>=0){
-                                char sb2[128]; sprintf(sb2,"%s",L(S_QSTATE_DONE));
-                                LvSetUtf8(g_queue,prow,3,sb2);
-                                LvSetUtf8(g_queue,prow,2,"100%");
-                                queueUpdateBar(pid);
-                            }
-                            int next=pit->second.parentId;   // cascade to the grandparent
-                            pid=next;
-                        } else {
-                            break;   // not fully done yet; nothing to aggregate above
+            bool terminal=false, duplicate=false, stale=false, deferredDir=false;
+            int taskGeneration=(it!=g_tasks.end())?it->second.generation:0;
+            if(it!=g_tasks.end() && s->generation && it->second.generation!=s->generation) stale=true;
+            if(it!=g_tasks.end() && !stale && !s->synthetic){
+                terminal=(s->st==XS_DONE||s->st==XS_ERROR);
+                duplicate=terminal && it->second.finishPosted && it->second.state==s->st;
+                if(it->second.isDir && terminal &&
+                   !(it->second.scanDone && it->second.pendingScans==0 && it->second.pendingChildren==0)){
+                    // A scan/list error can arrive before recursion finishes.
+                    // Record failure, but keep this directory open for its
+                    // outstanding scans/children and do not settle its parent.
+                    if(s->st==XS_ERROR) it->second.aggregateError=true;
+                    else if(s->st==XS_DONE && it->second.state!=XS_ERROR) it->second.state=XS_ACTIVE;
+                    if(s->st==XS_ERROR) it->second.state=XS_ERROR;
+                    deferredDir=terminal;
+                    updateTaskRow(s->id);
+                } else {
+                    it->second.state=s->st;
+                    if(s->st==XS_ERROR) it->second.aggregateError=true;
+                    if(s->st==XS_DONE) it->second.done=it->second.total?it->second.total:it->second.done;
+                    if(terminal) it->second.finishPosted=true;
+                    updateTaskRow(s->id);
+                    if(terminal && it->second.parentId &&
+                       it->second.parentSettledGeneration!=it->second.generation){
+                        int pid=it->second.parentId;
+                        it->second.parentSettledGeneration=it->second.generation;
+                        auto par=g_tasks.find(pid);
+                        if(par!=g_tasks.end()){
+                            if(it->second.aggregateError || s->st==XS_ERROR) par->second.aggregateError=true;
+                            if(par->second.pendingChildren>0) par->second.pendingChildren--;
                         }
+                        maybeFinishDirectoryTask(pid);
+                    }
+                    if(it->second.isDir && terminal){
+                        // Directory completion is announced once by the
+                        // aggregator's synthetic message, after scans and
+                        // children are truly finished.
+                        duplicate=true;
+                        maybeFinishDirectoryTask(s->id,s->generation);
                     }
                 }
             }
+            if(it!=g_tasks.end() && !stale && s->synthetic){
+                // maybeFinishDirectoryTask() marks the row before posting.
+                // That is not a duplicate: this posted message is the one
+                // UI notification for sound/open-with/autorun callbacks.
+                duplicate=!(it->second.finishPosted && it->second.state==s->st &&
+                            (s->st==XS_DONE || s->st==XS_ERROR));
+            }
+            if(stale || deferredDir) duplicate=true;
             ReleaseMutex(g_qMutex);
             InvalidateRect(g_queue,nullptr,FALSE);
             // I-15: notification sound on transfer completion / failure (Xftp behavior).
             // Beep only for the state we arrived at; worker posts XS_DONE/XS_ERROR exactly
             // once per task, so no duplicate beep for the same transition.
+            if(!duplicate){
             if(s->st==XS_DONE && g_soundDone) MessageBeep(MB_ICONASTERISK);
             else if(s->st==XS_ERROR && g_soundError) MessageBeep(MB_ICONHAND);
             // G-10: Open With — when the temp download finishes, launch the app.
             if(s->st==XS_DONE||s->st==XS_ERROR) openWithOnDone(s->id, s->st==XS_DONE);
             // I-12: scripted transfer --exit. When the --upload task finishes
             // and --exit was given, close the app so a batch script can proceed.
-            if(g_autorunUploadTaskId && s->id==g_autorunUploadTaskId && (s->st==XS_DONE||s->st==XS_ERROR)){
+            if(s->st==XS_ERROR && (s->id==g_autorunUploadTaskId ||
+                std::find(g_autorunTaskIds.begin(),g_autorunTaskIds.end(),s->id)!=g_autorunTaskIds.end()))
+                g_exitCode=1;
+            if(g_autorunUploadTaskId>0 && s->id==g_autorunUploadTaskId &&
+               (s->st==XS_DONE||s->st==XS_ERROR)){
                 g_autorunUploadTaskId=0;
                 if(g_autorunExit) PostMessage(hwnd,WM_CLOSE,0,0);
+            } else if(g_autorunUploadTaskId==-1 &&
+                      (s->st==XS_DONE||s->st==XS_ERROR) && !s->synthetic &&
+                      (!s->generation || s->generation==taskGeneration)){
+                auto ai=std::find(g_autorunTaskIds.begin(),g_autorunTaskIds.end(),s->id);
+                if(ai!=g_autorunTaskIds.end()){
+                    g_autorunTaskIds.erase(ai);
+                    if(g_autorunTaskIds.empty()){
+                        g_autorunUploadTaskId=0;
+                        if(g_autorunExit) PostMessage(hwnd,WM_CLOSE,0,0);
+                    }
+                }
             }
             // ---- Direct Edit (macdonald-01): edit-download finished -> open editor ----
             // F-01: only act on a terminal state (XS_DONE/XS_ERROR). runDownload
@@ -7905,16 +9453,47 @@ static LRESULT CALLBACK WndProcInner(HWND hwnd,UINT m,WPARAM wp,LPARAM lp){
                 // XS_ACTIVE (or any other intermediate state): keep waiting for
                 // the terminal state; do not touch g_edit here.
             }
+            } // !duplicate side effects
             delete s;
             return 0; }
+        case WM_APP_DIRSCAN: {
+            DirScanMsg* sm=(DirScanMsg*)lp;
+            WaitForSingleObject(g_qMutex,INFINITE);
+            auto it=g_tasks.find(sm->id);
+            if(it!=g_tasks.end() && (!sm->generation || it->second.generation==sm->generation)){
+                it->second.scanDone=true; it->second.scanPosted=true;
+                // Every recursive walk shares the top-level directory task.
+                if(it->second.pendingScans>0) it->second.pendingScans--;
+                if(!sm->ok) it->second.aggregateError=true;
+                updateTaskRow(sm->id);
+                maybeFinishDirectoryTask(sm->id,sm->generation);
+            }
+            ReleaseMutex(g_qMutex);
+            delete sm; return 0; }
         case WM_APP_ADDDL: { // I-07: worker -> UI "add one download task" (queueAdd is a UI op)
-            struct DD{ std::string remote,local,name; unsigned long long size; int parentId; };
-            DD* dd=(DD*)lp;
-            int tid=queueAdd(g_mainHwnd,XD_DOWN,dd->name,dd->local,dd->remote,dd->size,dd->parentId,false);
-            enqueue(WC_DOWNLOAD,dd->remote,dd->local,dd->name,g_port,tid);
+            DownloadAddMsg* dd=(DownloadAddMsg*)lp;
+            bool current=true;
+            if(dd->parentId){
+                WaitForSingleObject(g_qMutex,INFINITE);
+                auto pt=g_tasks.find(dd->parentId);
+                if(pt==g_tasks.end() || (dd->generation && pt->second.generation!=dd->generation)) current=false;
+                ReleaseMutex(g_qMutex);
+            }
+            if(current){
+                int tid=queueAdd(g_mainHwnd,XD_DOWN,dd->name,dd->local,dd->remote,dd->size,dd->parentId,false,dd->mtime);
+                // queueAdd inherits the parent's stable tab/epoch. Pass the
+                // explicit tab as well for top-level/robustness and never use
+                // whichever tab happens to be active in the UI right now.
+                // Do NOT pass dd->generation: this is a brand-new task whose own
+                // attempt counter starts at 0. Handing it the parent directory's
+                // retry generation makes runDownload() treat the child as stale,
+                // so it returns without transferring or posting a terminal
+                // state and the parent's pendingChildren never reaches zero.
+                enqueue(WC_DOWNLOAD,dd->remote,dd->local,dd->name,dd->port,tid,false,dd->tabId);
+            }
             delete dd; return 0; }
         case WM_APP_XFER: { std::pair<std::string,unsigned long long>* p=(std::pair<std::string,unsigned long long>*)lp;
-            char b[700]; sprintf(b,"%s %s (%s)",L(S_STATUS_TRANS),p->first.c_str(),fmtSize(p->second).c_str()); statusSet(0,b); delete p; return 0; }
+            char b[700]; snprintf(b,sizeof(b),"%s %s (%s)",L(S_STATUS_TRANS),p->first.c_str(),fmtSize(p->second).c_str()); statusSet(0,b); delete p; return 0; }
         // ---- Direct Edit (macdonald-01) ----
         case WM_APP_EDIT_UPLOAD: {
             // Editor closed and file was modified -> confirm before uploading back.
@@ -7948,15 +9527,20 @@ static LRESULT CALLBACK WndProcInner(HWND hwnd,UINT m,WPARAM wp,LPARAM lp){
             }
             return 0; }
         case WM_APP_DONE: {
-            if(isConn()) enqueue(WC_LIST_REMOTE);
-            refreshLocal(); statusSet(0,L(S_READY)); return 0;
+            // P-: a pool transfer posts DONE twice and a batch posts once per
+            // file. Coalesce the expensive full re-list into one per burst.
+            if(!g_listRefreshPending){
+                g_listRefreshPending=true;
+                SetTimer(hwnd,4,300,nullptr);
+            }
+            statusSet(0,L(S_READY)); return 0;
         }
         case WM_APP_DIRSIZE: {   // G-14: worker finished du; show the total.
             struct DS{std::string path; unsigned long long size; bool ok; std::string msg;};
             DS* ds=(DS*)lp;
             if(ds){
                 if(ds->ok){
-                    char msg[256]; sprintf(msg,"%s\n\nTotal: %s (%llu bytes)",
+                    char msg[256]; snprintf(msg,sizeof(msg),"%s\n\nTotal: %s (%llu bytes)",
                         ds->path.c_str(), fmtSize(ds->size).c_str(), ds->size);
                     MessageBoxW(hwnd, utf8ToWide(msg).c_str(), DW(DK_CONFIRM).c_str(), MB_ICONINFORMATION);
                     logLine("Directory size "+ds->path+" = "+fmtSize(ds->size));
@@ -7991,17 +9575,26 @@ static LRESULT CALLBACK WndProcInner(HWND hwnd,UINT m,WPARAM wp,LPARAM lp){
             ThumbMsg* tm=(ThumbMsg*)lp;
             if(tm){
                 if(InterlockedCompareExchange(&g_thumbGen,0,0)==tm->gen && g_thumbImg && g_thumbImgSize==ThumbPx()){
+                    // 缓存封顶：位图只增不减，跨目录浏览会耗尽进程的 GDI 上限。重建后
+                    // 两个面板的行索引全部失效，必须立刻重填（重填会重新排队可见缩略图）。
+                    if(g_thumbFileIdx.size()>=kThumbCacheMax){
+                        thumbCacheReset();
+                        populateListView(g_locList,g_localList);
+                        populateListView(g_remList,g_remoteList);
+                    }
                     int idx=ImageList_Add(g_thumbImg,tm->hb,nullptr);
                     if(idx>=0) g_thumbFileIdx[tm->path]=idx;
-                    // Update every row showing this file (local pane only).
-                    for(int r=0;r<ListView_GetItemCount(g_locList);++r){
-                        std::string n=LvGetUtf8(g_locList,r,0);
-                        std::string fp=g_localDir.empty()?n:g_localDir+"\\"+n;
-                        if(fp==tm->path){
-                            LVITEMW ii{}; ii.mask=LVIF_IMAGE; ii.iItem=r; ii.iSubItem=0; ii.iImage=idx;
-                            ListView_SetItem(g_locList,&ii);
-                            break;
-                        }
+                    // P-: let the ListView locate the row instead of reading and
+                    // rebuilding every name in the pane on each decoded thumbnail.
+                    std::string base=tm->path;
+                    size_t sl=base.find_last_of("\\/");
+                    if(sl!=std::string::npos) base=base.substr(sl+1);
+                    std::wstring wbase=utf8ToWide(base);
+                    LVFINDINFOW fi{}; fi.flags=LVFI_STRING; fi.psz=wbase.c_str();
+                    int r=ListView_FindItem(g_locList,-1,&fi);
+                    if(r>=0){
+                        LVITEMW ii{}; ii.mask=LVIF_IMAGE; ii.iItem=r; ii.iSubItem=0; ii.iImage=idx;
+                        ListView_SetItem(g_locList,&ii);
                     }
                 }
                 DeleteObject(tm->hb);
@@ -8010,50 +9603,20 @@ static LRESULT CALLBACK WndProcInner(HWND hwnd,UINT m,WPARAM wp,LPARAM lp){
             return 0;
         }
         case WM_DROPFILES: {
-            HDROP hd=(HDROP)wp; wchar_t wpath[MAX_PATH];
-            UINT n=DragQueryFileW(hd,0xFFFFFFFF,nullptr,0);
-            // P1#24: the old test compared a client-area point against screen
-            // rectangles, so the target pane was decided at random. Hit-test with
-            // the window under the cursor instead.
+            HDROP hd=(HDROP)wp;
             POINT pt; GetCursorPos(&pt);
-            HWND under = WindowFromPoint(pt);
-            bool overRemote = (under==g_remList || under==g_remList || IsChild(g_remList,under));
-            bool overLocal  = (under==g_locList || IsChild(g_locList,under));
-            if(!overRemote && !overLocal){
-                // Fallback: use the pane rectangles in a single coordinate space.
-                HWND hit=ChildWindowFromPoint(g_mainHwnd, [&]{ POINT p=pt; ScreenToClient(g_mainHwnd,&p); return p; }());
-                overRemote = (hit && (hit==g_remList || IsChild(g_remList,hit)));
-                overLocal  = (hit && (hit==g_locList || IsChild(g_locList,hit)));
+            HWND under=WindowFromPoint(pt);
+            int dstPane=paneOfHwnd(under);
+            if(dstPane<0){
+                POINT p=pt; ScreenToClient(g_mainHwnd,&p);
+                dstPane=paneOfHwnd(ChildWindowFromPoint(g_mainHwnd,p));
             }
-            if(!overRemote && !overLocal){
+            if(dstPane<0){
                 DragFinish(hd);
-                logLine("Drop ignored: release over a file pane to upload.");
+                logLine("Drop ignored: release over a file pane or tab bar.");
                 return 0;
             }
-            for(UINT i=0;i<n;i++){
-                // 用 W 版取路径再转 UTF-8：中文/空格文件名以 ANSI 取出会损坏。
-                DragQueryFileW(hd,i,wpath,MAX_PATH);
-                std::string path=wideToUtf8(wpath);
-                DWORD a=GetFileAttributesW(wpath);
-                if((a!=INVALID_FILE_ATTRIBUTES) && (a&FILE_ATTRIBUTE_DIRECTORY)) continue;
-                if(overLocal){
-                    // P1#24: dropping files onto the LOCAL pane used to trigger an
-                    // unrelated download of whatever happened to be selected. The
-                    // local pane already holds these files, so this is a no-op.
-                    logLine("Drop onto the local pane ignored: files are already local.");
-                    continue;
-                } else if(overRemote){
-                    // dropped onto remote pane: upload this local file
-                    if(!isConn()){ logLine("Not connected."); continue; }
-                    std::string name=path; auto sl=name.find_last_of('\\'); if(sl!=std::string::npos) name=name.substr(sl+1);
-                    unsigned long long total=0; WIN32_FILE_ATTRIBUTE_DATA fa{};
-                    if(GetFileAttributesExW(wpath,GetFileExInfoStandard,&fa)) total=((unsigned long long)fa.nFileSizeHigh<<32)|fa.nFileSizeLow;
-                    std::string remote=remoteJoin(g_remoteDir,name);
-                    int tid=queueAdd(hwnd,XD_UP,name,path,remote,total);
-                    enqueue(WC_UPLOAD,path,remote,name,g_port,tid);
-                    logLine("Queued upload (drop): "+name);
-                }
-            }
+            externalHdropToPane(hwnd,dstPane,hd);
             DragFinish(hd);
             return 0; }
         case WM_MOUSEMOVE:   // G-09: session-tree drag-and-drop highlight
@@ -8100,20 +9663,28 @@ static LRESULT CALLBACK WndProcInner(HWND hwnd,UINT m,WPARAM wp,LPARAM lp){
                 TreeView_SelectDropTarget(g_sess,nullptr);
             }
             return 0;
+        case WM_CLOSE:
+            DestroyWindow(hwnd); return 0;
         case WM_DESTROY: dbgLine("WndProc","WM_DESTROY");
-            InterlockedExchange(&g_exiting,1);   // T-08: unblock a worker waiting on a conflict prompt
+            InterlockedExchange(&g_exiting,1);   // unblock conflict/host-key prompts
+            InterlockedExchange(&g_shutdownStarted,1);
+            cancelAllTransfers();                // shutdown sockets and wake all I/O loops
             thumbShutdown();                     // P-02: stop the background thumbnail decoder
             unregisterDropTargets();             // I-08: revoke OLE drop targets before controls die
             KillTimer(hwnd,1); KillTimer(hwnd,2); KillTimer(hwnd,3);
-            SetEvent(g_cflAnsReady);
+            if(g_cflAnsReady) SetEvent(g_cflAnsReady);
             enqueue(WC_QUIT);
-            if(g_worker){ ResumeThread(g_worker); WaitForSingleObject(g_worker,2000); CloseHandle(g_worker); g_worker=nullptr; }
-            // B-10: the previous code waited only for the control worker; the
-            // transfer-thread pool kept running after the window was destroyed and
-            // could PostMessage to a dead HWND (LPARAM heap leak / stale state).
-            // Stop the pool here so no transfer thread outlives the window.
+            if(g_worker){
+                SetEvent(g_qWake);
+                // Cancellation must be allowed to unwind; waiting only 2 s and
+                // closing the handle can strand a thread inside TabCtx state.
+                DWORD wr=WaitForSingleObject(g_worker,15000);
+                if(wr==WAIT_OBJECT_0){ CloseHandle(g_worker); g_worker=nullptr; }
+                else dbgLine("WM_DESTROY","control worker did not exit within 15s; leaving handle open");
+            }
+            // Stop pool only after the control worker cannot dispatch new jobs.
             xferPoolShutdown();
-            PostQuitMessage(0); return 0;
+            PostQuitMessage(g_exitCode); return 0;
     }
     return DefWindowProcW(hwnd,m,wp,lp);
 }
@@ -8333,8 +9904,21 @@ int WINAPI WinMain(HINSTANCE hInst,HINSTANCE,LPSTR,int nShow){
         auto upf=a.find("-upload-files:");
         if(upf!=std::string::npos){
             std::string rest=a.substr(upf+14);
-            // strip a trailing newline/quote
+            // strip a trailing newline
             while(!rest.empty()&&(rest.back()=='\r'||rest.back()=='\n')) rest.pop_back();
+            // Accept --exit after the file list as well as before it; otherwise
+            // it becomes part of the last quoted/unquoted filename.
+            { size_t xp=rest.rfind("--exit");
+              if(xp!=std::string::npos && (xp==0 || rest[xp-1]==' ' || rest[xp-1]=='\t')){
+                  size_t after=xp+6;
+                  while(after<rest.size() && (rest[after]==' '||rest[after]=='\t'||rest[after]=='\"')) ++after;
+                  if(after==rest.size()){
+                      rest.erase(xp);
+                      while(!rest.empty()&&(rest.back()==' '||rest.back()=='\t')) rest.pop_back();
+                      g_autorunExit=1;
+                  }
+              }
+            }
             // split on '|'
             std::vector<std::string> parts; std::string cur;
             for(char ch:rest){
@@ -8404,6 +9988,22 @@ int WINAPI WinMain(HINSTANCE hInst,HINSTANCE,LPSTR,int nShow){
         std::string a=GetCommandLineA();
         if(a.find("-import-xshell")!=std::string::npos)
             importXshellSessions(nullptr,true);
+        // -import-file:"<path>" — same code path as File > Import Session:
+        // accepts .xsh/.xh and .xts backups (silent, no dialog).
+        size_t ifp=a.find("-import-file:");
+        if(ifp!=std::string::npos){
+            std::string p=a.substr(ifp+13);
+            size_t first=p.find_first_not_of(" \t");
+            if(first!=std::string::npos) p=p.substr(first);
+            if(!p.empty() && p[0]=='"'){
+                size_t end=p.find('"',1);
+                p=(end==std::string::npos)?p.substr(1):p.substr(1,end-1);
+            }else{
+                size_t end=p.find(' ');
+                if(end!=std::string::npos) p=p.substr(0,end);
+            }
+            if(!p.empty()){ std::string err; importSessionFilePath(p,err); }
+        }
         if(a.find("-install-shellmenu")!=std::string::npos)
             installShellMenu(nullptr,true);
         if(a.find("-uninstall-shellmenu")!=std::string::npos)
@@ -8416,6 +10016,7 @@ int WINAPI WinMain(HINSTANCE hInst,HINSTANCE,LPSTR,int nShow){
     // P2#36: only fall back to the system language when nothing was stored.
     if(!g_langFromIni) g_lang=DetectSystemLang();
     g_qMutex=CreateMutexA(nullptr,FALSE,nullptr);
+    g_qWake=CreateEventW(nullptr,FALSE,FALSE,nullptr);   // H-09: queue wakeup
     InitializeCriticalSection(&g_xferCs);   // T-04 transfer pool
     cancelInit();                           // P0: transfer-cancellation socket registry
     // PIXEL-GAP 修复：ApplyThumbMode() 在 px==0（默认非缩略图模式）时也会调用
@@ -8468,11 +10069,16 @@ int WINAPI WinMain(HINSTANCE hInst,HINSTANCE,LPSTR,int nShow){
     g_resumeEvent=CreateEventA(nullptr,TRUE,TRUE,nullptr);
     cflInit();   // T-08: overwrite/conflict prompt handshake between worker and UI
     hkInit();    // S-06: host-key confirmation handshake between worker and UI
-    g_worker=CreateThread(nullptr,0,workerThread,nullptr,CREATE_SUSPENDED,nullptr);
-    // WM_CREATE already queued the initial local listing (refreshLocal), but the
-    // worker didn't exist yet so nothing resumed it. Resume once now so it picks
-    // up that pending task; it re-suspends itself when the queue drains.
-    if(g_worker) ResumeThread(g_worker);
+    // H-09: the worker parks itself on g_qWake when the queue is empty, so it
+    // must start RUNNING. The old code created it CREATE_SUSPENDED and relied on
+    // ResumeThread from enqueue; that resume was removed with the event rewrite,
+    // leaving the thread permanently suspended (every connect/list silently
+    // queued but never executed).
+    g_worker=CreateThread(nullptr,0,workerThread,nullptr,0,nullptr);
+    // WM_CREATE already queued the initial local listing (refreshLocal). The
+    // worker may reach WaitForSingleObject before or after this SetEvent; either
+    // way the event stays signaled until it consumes the queued task.
+    if(g_qWake) SetEvent(g_qWake);
     ShowWindow(hwnd,nShow); UpdateWindow(hwnd);
     masterUnlockAtStartup(hwnd);   // macdonald-13：启用主密码时启动解锁会话密码
     i12MaybeAutoFxp(hwnd);         // T-12: scripted FXP test entry (--fxp)
@@ -8500,12 +10106,21 @@ int WINAPI WinMain(HINSTANCE hInst,HINSTANCE,LPSTR,int nShow){
         TranslateMessage(&msg); DispatchMessageW(&msg);
     }
     dbgLine("WinMain","message loop exited (WM_QUIT received)");
-    if(g_worker){ CloseHandle(g_worker); g_worker=nullptr; }
+    // If cancellation could not unwind a network worker, do not tear down
+    // locks/session state it may still be using. ExitProcess lets the OS reclaim
+    // all process resources without exposing a use-after-free at shutdown.
+    if(g_abnormalThreadExit) ExitProcess(1);
+    if(g_worker){
+        if(WaitForSingleObject(g_worker,0)==WAIT_OBJECT_0){ CloseHandle(g_worker); g_worker=nullptr; }
+        else ExitProcess(1);
+    }
+    if(g_qWake){ CloseHandle(g_qWake); g_qWake=nullptr; }   // H-09
     if(g_qMutex){ CloseHandle(g_qMutex); g_qMutex=nullptr; }
     xferPoolShutdown();                     // T-04 transfer pool
+    if(g_abnormalThreadExit) ExitProcess(1);
     DeleteCriticalSection(&g_xferCs);
     // P-13: flush and close the persistent transfer log before Winsock cleanup.
-    { logFileCsEnsure(); EnterCriticalSection(&g_logFileCs);
+    { logFileCsEnsure();   // acquires g_logFileCs — do NOT enter it twice
       if(g_logFileHandle){ fclose(g_logFileHandle); g_logFileHandle=nullptr; }
       LeaveCriticalSection(&g_logFileCs);
       if(g_logFileCsInit){ DeleteCriticalSection(&g_logFileCs); g_logFileCsInit=false; } }

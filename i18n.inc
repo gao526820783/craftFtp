@@ -138,6 +138,12 @@ enum {
   // 标签右键（资源 531）
   S_TAB_NEWLOCALTAB, S_TAB_RENAME, S_TAB_CLOSEALL,
   S_TAB_NEWGROUP, S_TAB_NEXTGROUP, S_TAB_PREVGROUP,
+  // 队列「失败原因」列 + 失败原因文案
+  S_Q_REASON,
+  S_R_LOCALNOWRITE, S_R_LOCALCREATE, S_R_NOSRC, S_R_LOCALWRITE,
+  S_R_REMOTEOPEN, S_R_REMOTEREAD, S_R_REMOTEWRITE,
+  S_R_NOTCONN, S_R_CANCELLED, S_R_SIZEMISMATCH, S_R_UNSAFE,
+  S_R_STALE, S_R_LISTFAIL, S_R_FAILED,
   S_COUNT // sentinel
 };
 // UTF-8 string tables. L(k) returns the active-language UTF-8 string.
@@ -522,6 +528,21 @@ static const char* S_ZH[S_COUNT]={
   /*S_TAB_NEWGROUP*/"创建新的选项卡组(&N)",
   /*S_TAB_NEXTGROUP*/"移动到下一个选项卡组(&M)",
   /*S_TAB_PREVGROUP*/"移动到上一个选项卡组(&P)",
+  /*S_Q_REASON*/"失败原因",
+  /*S_R_LOCALNOWRITE*/"本地目录不可写或不存在",
+  /*S_R_LOCALCREATE*/"无法创建本地文件",
+  /*S_R_NOSRC*/"无法读取本地文件",
+  /*S_R_LOCALWRITE*/"写入本地文件失败",
+  /*S_R_REMOTEOPEN*/"无法打开远程文件",
+  /*S_R_REMOTEREAD*/"读取远程数据失败",
+  /*S_R_REMOTEWRITE*/"写入远程数据失败",
+  /*S_R_NOTCONN*/"连接已断开",
+  /*S_R_CANCELLED*/"已取消",
+  /*S_R_SIZEMISMATCH*/"文件大小不一致",
+  /*S_R_UNSAFE*/"路径包含非法字符",
+  /*S_R_STALE*/"会话已重连，任务已作废",
+  /*S_R_LISTFAIL*/"远程目录列表失败",
+  /*S_R_FAILED*/"传输失败",
 };
 static const char* S_EN[S_COUNT]={
   /*S_FILE*/"&File",
@@ -904,6 +925,21 @@ static const char* S_EN[S_COUNT]={
   /*S_TAB_NEWGROUP*/"&New Tab Group",
   /*S_TAB_NEXTGROUP*/"&Move to Next Tab Group",
   /*S_TAB_PREVGROUP*/"Move to &Previous Tab Group",
+  /*S_Q_REASON*/"Reason",
+  /*S_R_LOCALNOWRITE*/"Local directory not writable or missing",
+  /*S_R_LOCALCREATE*/"Cannot create local file",
+  /*S_R_NOSRC*/"Cannot read local file",
+  /*S_R_LOCALWRITE*/"Local write failed",
+  /*S_R_REMOTEOPEN*/"Cannot open remote file",
+  /*S_R_REMOTEREAD*/"Remote read failed",
+  /*S_R_REMOTEWRITE*/"Remote write failed",
+  /*S_R_NOTCONN*/"Not connected",
+  /*S_R_CANCELLED*/"Cancelled",
+  /*S_R_SIZEMISMATCH*/"Size mismatch",
+  /*S_R_UNSAFE*/"Unsafe path",
+  /*S_R_STALE*/"Session reconnected; task dropped",
+  /*S_R_LISTFAIL*/"Remote listing failed",
+  /*S_R_FAILED*/"Transfer failed",
 };
 static const char* L(int k){ return g_lang==LANG_ZH ? S_ZH[k] : S_EN[k]; }
 // Generic UTF-8 <-> UTF-16 helpers for file names / paths (not just UI keys).
@@ -1057,6 +1093,7 @@ static HMENU BuildLangMenu(HWND hwnd){
     AppendMenuW(m,MF_STRING,IDM_KEYWIZ,W(S_TOOL_KEYWIZ).c_str());
     AppendMenuW(m,MF_STRING,IDM_TOOL_XAGENT,W(S_TOOL_XAGENT).c_str());
     AppendMenuW(m,MF_STRING,IDM_AUTHMGR,W(S_TOOL_AUTHPROFILE).c_str());
+    AppendMenuW(m,MF_STRING,IDM_XSHELL_IMPORT,W(S_XSHELL_IMPORT).c_str());
     AppendMenuA(m,MF_SEPARATOR,0,nullptr);
     AppendMenuW(m,MF_STRING,IDM_MASTER,W(S_TOOL_MASTERPASS).c_str());
     AppendMenuA(m,MF_SEPARATOR,0,nullptr);
@@ -1114,11 +1151,10 @@ static void RefreshAllHeaders(HWND hwnd){
         // 远程面板 6 列（Xftp 8 对齐）：名称/大小/类型/修改时间/属性/所有者,权限
         {g_remList,0,S_COL_NAME,200},{g_remList,1,S_COL_SIZE,90},{g_remList,2,S_COL_TYPE,62},
         {g_remList,3,S_COL_MODIFIED,188},{g_remList,4,S_COL_ATTRS,90},{g_remList,5,S_COL_OWNER,120},
-        // L-04 队列 8 列：名称/状态/进度/大小/本地/远程/速度/预计剩余
+        // 队列：Xftp 原图 7 列（名称/状态/进度/大小/本地/方向/远程）+ 失败原因
         {g_queue,0,S_Q_FILE,160},{g_queue,1,S_Q_STATUS,70},{g_queue,2,S_Q_PROGRESS,90},
         {g_queue,3,S_Q_SIZE,70},{g_queue,4,S_Q_LOCALPATH,140},{g_queue,5,S_Q_DIR,40},
-        {g_queue,6,S_Q_REMOTEPATH,140},{g_queue,7,S_Q_SPEED,70},{g_queue,8,S_Q_ETAREMAIN,90},
-        {g_queue,9,S_Q_ELAPSED,86},
+        {g_queue,6,S_Q_REMOTEPATH,140},{g_queue,7,S_Q_REASON,200},
         // 会话属性表：属性名 / 值
         {g_sessPropCtl,0,S_PROP_TITLE,60},{g_sessPropCtl,1,S_PROP_TITLE,130},
     };

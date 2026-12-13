@@ -255,6 +255,7 @@ static const int WM_APP_EDIT_UPLOAD=WM_APP+7, WM_APP_EDIT_DONE=WM_APP+8;  // Dir
 static const int WM_APP_CFLRES=WM_APP+9;   // T-08: UI answers a worker's overwrite prompt
 static const int WM_APP_ADDDL=WM_APP+10;   // I-07: worker -> UI "add one download task"
 static const int WM_APP_EXEC=WM_APP+11;    // F-09: exec-dialog thread -> UI result
+static const int WM_APP_ASSETS=WM_APP+12;  // worker -> UI: enumerated JumpServer assets
 static const int WM_APP_HOSTKEY=WM_APP+12; // S-06: worker -> UI "verify unknown host key"
 static const int WM_APP_SYNC_PLAN=WM_APP+18; // F-05: sync scan thread -> UI "plan ready"
 static const int WM_APP_AUTORUN=WM_APP+17; // WM_CREATE 就绪后触发命令行自动连接（绕过 WM_CREATE SEH 中断）
@@ -286,6 +287,23 @@ struct FileInfo {
     std::string perms;   // 八进制/符号权限串，如 "644" 或 "drwxr-xr-x"
     std::string owner;   // 所有者:组，如 "0/0" 或 "test/test"
 };
+
+// ---- JumpServer asset picker (方案 B) --------------------------------------
+// A bastion's SFTP root exposes virtual folders (Favorite / Default) whose
+// children are the real servers. We enumerate them once on the worker thread
+// after connect into g_assetServers, then the address-bar drop lists them and
+// the last-entered asset is remembered per host+user in sessions.ini [assets].
+struct AssetEntry { std::string group; std::string name; std::string path; };
+static std::vector<AssetEntry> g_assetServers;      // written by worker, swapped on UI thread
+static std::string g_assetOwner;                    // "host:user" this enumeration belongs to
+static std::string assetKey(const std::string& host,const std::string& user){
+    // ini keys cannot reliably contain ':' / '\\' / '['; encode to safe chars.
+    std::string k; k.reserve(host.size()+user.size()+1);
+    for(char c:host) k+= (c==':'||c=='\\'||c=='/'||c=='='||c=='['||c==']')?'_':c;
+    k+='@';
+    for(char c:user) k+= (c==':'||c=='\\'||c=='/'||c=='='||c=='['||c==']')?'_':c;
+    return k;
+}
 
 // ---- P0#5 远端文件名安全过滤 ----
 // Filter any byte that is not safe as a local Windows filename component:
@@ -596,7 +614,10 @@ static int g_cfgUsePkcs11=0; static std::string g_cfgPkcs11Path;
 static std::string g_cfgCertPath;
 // macdonald-15 跳转主机代理 (ProxyJump)：经跳板机转发 SFTP/SSH 连接。空串=不启用。
 static std::string g_cfgJumpUser, g_cfgJumpHost; static int g_cfgJumpPort=22;
-// S-06: known SSH host keys, keyed by "host:port" -> SHA256 base64 fingerprint.
+// S-06: known SSH host keys, keyed by "host:port|keytype" -> SHA256 base64 fp.
+// BUG-34: the "|keytype" suffix keeps rsa/ecdsa/ed25519 keys of the same host
+// separate, so negotiating a different algorithm is not a false MITM alarm.
+// Legacy "host:port" keys (no suffix) are still accepted and migrated on match.
 // Populated from sessions.ini [hostkeys]; used for first-connect verification.
 // B-03: g_knownHosts is accessed from worker threads (sftpCheckHostKey find/
 // insert) and the UI thread (host-key manager dialog list/delete). A std::map
@@ -801,11 +822,13 @@ static void RefreshToolbar(HWND hwnd){ (void)hwnd; tbRefresh(); }
 // 原声明在 layout_ui.inc；移至此处以便 PaneIconIndex 在 populateListView 之前定义。
 static HIMAGELIST g_paneImg=nullptr;
 static std::map<std::string,int> g_extIcon;   // 扩展名(含点,小写) -> ImageList 索引
+static std::map<std::string,int> g_lnkIcon;   // 快捷方式完整路径 -> ImageList 索引（每个 .lnk 图标不同）
 static int g_dirIconIdx=0;                    // 文件夹图标在 g_paneImg 中的索引
 // F-03: 缩略图模式专用的 ImageList（尺寸 = ThumbPx()）。开启时图片文件用实际
 // 缩略图，其余文件用同尺寸类型图标；关闭时列表回到 g_paneImg（16px）。
 static HIMAGELIST g_thumbImg=nullptr;
 static std::map<std::string,int> g_thumbExtIcon;   // 扩展名 -> g_thumbImg 类型图标索引
+static std::map<std::string,int> g_thumbLnkIcon;   // 完整路径 -> g_thumbImg 快捷方式图标索引
 static std::map<std::string,int> g_thumbFileIdx;   // 完整路径 -> g_thumbImg 缩略图索引
 static int g_thumbDirIdx=0;                        // 文件夹在 g_thumbImg 中的索引
 static int g_thumbImgSize=0;                       // g_thumbImg 当前边长（px）
@@ -1064,12 +1087,24 @@ static HANDLE g_hkMutex=nullptr;
 static std::deque<std::shared_ptr<HostKeyReq>> g_hkPending;
 // ---- MFA / keyboard-interactive: worker asks, UI answers (same pattern as host key) ----
 struct MfaReq {
+    // kind: 0 = MFA/OTP challenge (dialog 120); 1 = full SSH auth dialog (121)
+    int kind=0;
     std::string name;                        // server/auth name (dialog title hint)
     std::string instruction;                 // server instruction text
+    std::string title;                       // 非空时覆盖对话框标题（连接时密码框复用本结构）
     std::vector<std::string> prompts;        // e.g. ["Verification code:"]
     std::vector<std::string> answers;        // filled by the UI dialog
+    // --- full SSH auth dialog (kind=1) fields ---
+    std::string host, user, serverType;      // info header: remote host / login / server type
+    int authMethod=0;                        // 0=password,1=publickey,2=keyboard-interactive
+    std::string keyPath, keyPass;            // public-key auth inputs from the dialog
+    bool remember=false;                     // "记住密码"
     HANDLE ansEvent=nullptr;
     bool ok=false;                           // false = user cancelled / timed out
+    // RAII: the worker and the UI thread both SetEvent this handle but neither
+    // closes it (closing races with the other thread's SetEvent). The last
+    // shared_ptr owner closes it here, after both threads are done with it.
+    ~MfaReq(){ if(ansEvent){ CloseHandle(ansEvent); ansEvent=nullptr; } }
 };
 static HANDLE g_mfaReqReady=nullptr;
 static HANDLE g_mfaMutex=nullptr;
@@ -1212,7 +1247,7 @@ static std::string mpDecryptField(const std::string& stored){
 
 
 
-enum WCmd { WC_CONNECT, WC_LIST_REMOTE, WC_LIST_LOCAL, WC_UPLOAD, WC_DOWNLOAD, WC_MKDIR, WC_DELETE, WC_RENAME, WC_DISCONNECT, WC_QUIT, WC_CHMOD, WC_DOWNLOAD_DIR, WC_FXP, WC_DIRSIZE, WC_SEARCH, WC_KEEPALIVE };  // macdonald-07 + I-07 dir download + T-12 FXP + G-14 dir size + G-05 recursive search
+enum WCmd { WC_CONNECT, WC_LIST_REMOTE, WC_LIST_LOCAL, WC_UPLOAD, WC_DOWNLOAD, WC_MKDIR, WC_DELETE, WC_RENAME, WC_DISCONNECT, WC_QUIT, WC_CHMOD, WC_DOWNLOAD_DIR, WC_FXP, WC_DIRSIZE, WC_SEARCH, WC_KEEPALIVE, WC_ENUM_ASSETS };  // macdonald-07 + I-07 dir download + T-12 FXP + G-14 dir size + G-05 recursive search + asset picker
 struct Work { WCmd cmd; std::string a,b,c; int port; int taskId=0; std::string ren; unsigned long long tabId=0; unsigned long long srcTabId=0; bool fromSession=false; int generation=0; unsigned long long connGeneration=0; };  // stable tab identities; indices are never persisted across queue/async boundaries
 static bool workConnStale(const Work& w){
     return w.taskId>0 && w.connGeneration!=0 && g_workerCtx &&
@@ -1530,6 +1565,17 @@ static std::string iniGet(const std::string& path,const std::string& sec,const s
     }
 }
 static void saveSessions();   // 前置声明：供 loadSessions 首次种子会话使用
+
+// Per host+user memory of the last JumpServer asset the user entered (方案 B).
+// Stored in sessions.ini [assets] as key=<path>; path is a virtual SFTP path so
+// no credentials are involved. Safe to write whenever the user navigates.
+static std::string assetLoadLast(const std::string& key){
+    return iniGet(g_sessionsPath,"assets",key.c_str(),"");
+}
+static void assetSaveLast(const std::string& key,const std::string& path){
+    if(key.empty()||path.empty()) return;
+    WritePrivateProfileStringA("assets",key.c_str(),path.c_str(),g_sessionsPath.c_str());
+}
 
 // H-14: changing the master password while the vault is locked. At startup the
 // in-memory s.pass is empty but passStored holds ciphertext under the OLD key.
@@ -2055,10 +2101,6 @@ static INT_PTR CALLBACK settingsDlgProc(HWND dlg,UINT m,WPARAM wp,LPARAM){
             CheckDlgButton(dlg,2011,g_modeZ?BST_CHECKED:BST_UNCHECKED);
             return TRUE; }
         case WM_COMMAND:
-            { int cid=LOWORD(wp); int cnot=HIWORD(wp);
-              if(cid==1003){ HWND h3=GetDlgItem(dlg,1003); int l3=h3?(int)SendMessageW(h3,WM_GETTEXTLENGTH,0,0):-1;
-                wchar_t t3[64]={0}; if(h3) GetWindowTextW(h3,t3,64);
-                dbgLine("CONN-DLG","CMD1003 notify="+std::to_string(cnot)+" len="+std::to_string(l3)+" h3="+std::to_string((long long)(uintptr_t)h3)+" txt=["+wideToUtf8(t3)+"]"); } }
             if(LOWORD(wp)==IDOK){
                 g_remoteEnc    =(int)SendMessageA(GetDlgItem(dlg,2001),CB_GETCURSEL,0,0);
                 g_xferMode     =(int)SendMessageA(GetDlgItem(dlg,2002),CB_GETCURSEL,0,0);
@@ -2358,45 +2400,239 @@ static void askHostKeyUI(HWND h){
     SetEvent(req->ansEvent);
 }
 
+// ---- MFA/password dialog visuals: same style system as craftShell ----------
+// craftShell (src/app.cpp DrawMfaPrompt / DrawDialogBanner) uses an ImGui
+// modal: #F0F0F0 content, 1px #A0A0A0 border, a green rounded person badge,
+// and 87x26 right-aligned buttons with a blue-framed default. craftFtp is a
+// plain Win32 dialog, so replicate that look with GDI while keeping native
+// EDIT controls (input handling stays untouched and crash-safe).
+static const COLORREF kDlgContentBg = RGB(240,240,240);   // craftShell 240
+static const COLORREF kDlgBorder    = RGB(160,160,160);   // craftShell group border
+static const COLORREF kDlgBadgeGreen= RGB(0x6F,0xB2,0x3F); // craftShell auth badge
+static const COLORREF kDlgText      = RGB(32,32,32);
+static const COLORREF kDlgBlue      = RGB(0,120,215);     // craftShell primary button
+
+// Green rounded square + white person silhouette (craftShell DrawAuthBadgeIcon).
+static void drawAuthBadge(HDC dc,int x,int y,int sz){
+    HBRUSH gb=CreateSolidBrush(kDlgBadgeGreen);
+    HBRUSH wb=CreateSolidBrush(RGB(255,255,255));
+    RECT r{x,y,x+sz,y+sz};
+    HPEN oldPen=(HPEN)SelectObject(dc,GetStockObject(NULL_PEN));
+    HBRUSH oldBr=(HBRUSH)SelectObject(dc,gb);
+    RoundRect(dc,r.left,r.top,r.right,r.bottom,(int)(sz*0.16f),(int)(sz*0.16f));
+    int cx=x+sz/2;
+    int hr=(int)(sz*0.13f);
+    RECT head{cx-hr,y+(int)(sz*0.19f),cx+hr,y+(int)(sz*0.19f)+hr*2};
+    SelectObject(dc,wb); Ellipse(dc,head.left,head.top,head.right,head.bottom);
+    int bw=(int)(sz*0.40f);
+    RECT body{cx-bw/2,y+(int)(sz*0.50f),cx+bw/2,y+(int)(sz*0.80f)};
+    RoundRect(dc,body.left,body.top,body.right,body.bottom,(int)(sz*0.12f),(int)(sz*0.12f));
+    SelectObject(dc,oldBr); SelectObject(dc,oldPen);
+    DeleteObject(gb); DeleteObject(wb);
+}
+
+// Owner-draw OK/Cancel: 87x26 look, blue 2px frame on the default (OK).
+static void drawAuthButton(DRAWITEMSTRUCT* ds,bool primary){
+    HDC dc=ds->hDC; RECT rc=ds->rcItem;
+    bool hot=(ds->itemState & ODS_HOTLIGHT)!=0 || (ds->itemState & ODS_SELECTED)!=0;
+    COLORREF fill = primary ? (hot?RGB(0,105,190):RGB(240,248,255))
+                            : (hot?RGB(232,232,232):RGB(240,240,240));
+    HBRUSH br=CreateSolidBrush(fill); FillRect(dc,&rc,br); DeleteObject(br);
+    HPEN pen=CreatePen(PS_SOLID,primary?2:1,primary?kDlgBlue:kDlgBorder);
+    HPEN op=(HPEN)SelectObject(dc,pen);
+    Rectangle(dc,rc.left,rc.top,rc.right,rc.bottom);
+    SelectObject(dc,op); DeleteObject(pen);
+    int id=primary?DK_OK:DK_CANCEL;
+    std::wstring txt=DW(id);   // DK_* keys use D()/DW(), not W() (S_* keyspace)
+    SetBkMode(dc,TRANSPARENT); SetTextColor(dc,kDlgText);
+    DrawTextW(dc,txt.c_str(),(int)txt.size(),&rc,DT_SINGLELINE|DT_CENTER|DT_VCENTER);
+}
+
 // ---- MFA: UI dialog answers the worker's keyboard-interactive challenge ----
+// ---- JumpServer asset search panel (resource 122) -------------------------
+// Address-bar asset picker for large asset sets. Populated from g_assetServers
+// (already on the UI thread via WM_APP_ASSETS). Filtering is a case-insensitive
+// substring match on name/group/path; result goes back as a path to navRemote.
+struct AssetSearchCtx {
+    std::vector<int> filtered;   // indices into g_assetServers
+    std::string outPath;
+};
+static void assetSearchRefill(HWND dlg,AssetSearchCtx* ctx,const std::wstring& query){
+    HWND lb=GetDlgItem(dlg,4602);
+    if(!lb) return;
+    SendMessageW(lb,LB_RESETCONTENT,0,0);
+    ctx->filtered.clear();
+    auto lower=[](wchar_t c){ return (c>=L'A'&&c<=L'Z')?(wchar_t)(c-L'A'+L'a'):c; };
+    std::wstring q(query); for(wchar_t& c:q) c=lower(c);
+    for(size_t i=0;i<g_assetServers.size();++i){
+        const AssetEntry& a=g_assetServers[i];
+        std::wstring hay=utf8ToWide(a.name)+L" "+utf8ToWide(a.group)+L" "+utf8ToWide(a.path);
+        for(wchar_t& c:hay) c=lower(c);
+        if(!q.empty() && hay.find(q)==std::wstring::npos) continue;
+        std::wstring label=utf8ToWide(a.name);
+        if(!a.group.empty()) label+=L"  ["+utf8ToWide(a.group)+L"]";
+        if(a.path==g_remoteDir) label+=L"  [current]";
+        int pos=(int)SendMessageW(lb,LB_ADDSTRING,0,(LPARAM)label.c_str());
+        // LBS_SORT reorders visible rows, so bind the real g_assetServers index
+        // as item data — LB_GETCURSEL alone would pick the wrong server.
+        if(pos!=LB_ERR) SendMessageW(lb,LB_SETITEMDATA,pos,(LPARAM)i);
+        ctx->filtered.push_back((int)i);
+    }
+    wchar_t buf[64]; swprintf(buf,64,L"%d servers",(int)ctx->filtered.size());
+    SetDlgItemTextW(dlg,4603,buf);
+}
+static INT_PTR CALLBACK assetSearchProc(HWND dlg,UINT msg,WPARAM wp,LPARAM lp){
+    if(msg==WM_INITDIALOG){
+        AssetSearchCtx* ctx=(AssetSearchCtx*)lp;
+        SetWindowLongPtrW(dlg,DWLP_USER,(LONG_PTR)ctx);
+        SetDlgItemTextW(dlg,4600,L"Type to filter, then pick a server:");
+        assetSearchRefill(dlg,ctx,L"");
+        SetFocus(GetDlgItem(dlg,4601));
+        return FALSE;
+    }
+    AssetSearchCtx* ctx=(AssetSearchCtx*)GetWindowLongPtrW(dlg,DWLP_USER);
+    if(msg==WM_COMMAND){
+        int id=LOWORD(wp), code=HIWORD(wp);
+        if(id==4601 && code==EN_CHANGE){
+            wchar_t buf[256]; GetDlgItemTextW(dlg,4601,buf,256);
+            if(ctx) assetSearchRefill(dlg,ctx,buf);
+            return TRUE;
+        }
+        if((id==4602 && code==LBN_DBLCLK)||id==IDOK){
+            HWND lb=GetDlgItem(dlg,4602);
+            int sel=(int)SendMessageW(lb,LB_GETCURSEL,0,0);
+            if(sel!=LB_ERR){
+                LRESULT data=SendMessageW(lb,LB_GETITEMDATA,sel,0);
+                if(ctx && data>=0 && data<(LRESULT)g_assetServers.size())
+                    ctx->outPath=g_assetServers[(size_t)data].path;
+            }
+            EndDialog(dlg,IDOK); return TRUE;
+        }
+        if(id==IDCANCEL){ EndDialog(dlg,IDCANCEL); return TRUE; }
+    }
+    if(msg==WM_CTLCOLORDLG || msg==WM_CTLCOLORSTATIC || msg==WM_CTLCOLORLISTBOX || msg==WM_CTLCOLORBTN){
+        HDC dc=(HDC)wp; SetBkMode(dc,TRANSPARENT);
+        if(msg!=WM_CTLCOLORBTN) SetTextColor(dc,kDlgText);
+        static HBRUSH bg=nullptr; if(!bg) bg=CreateSolidBrush(kDlgContentBg);
+        return (LRESULT)bg;
+    }
+    if(msg==WM_CTLCOLOREDIT){
+        HDC dc=(HDC)wp; SetBkColor(dc,RGB(255,255,255)); SetTextColor(dc,kDlgText);
+        static HBRUSH eb=nullptr; if(!eb) eb=CreateSolidBrush(RGB(255,255,255));
+        return (LRESULT)eb;
+    }
+    return FALSE;
+}
+static bool showAssetSearch(HWND parent,std::string& outPath){
+    AssetSearchCtx ctx;
+    INT_PTR r=DialogBoxParamW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(122),parent,assetSearchProc,(LPARAM)&ctx);
+    if(r==IDOK && !ctx.outPath.empty()){ outPath=ctx.outPath; return true; }
+    return false;
+}
+
 static INT_PTR CALLBACK mfaDlgProc(HWND dlg,UINT msg,WPARAM wp,LPARAM lp){
-    MfaReq* req=(MfaReq*)lp;
+    // CRASH FIX: DialogBoxParamW's lp is valid ONLY during WM_INITDIALOG.
+    // For every later message lp holds an unrelated value (e.g. the control
+    // HWND for WM_COMMAND). Using it as MfaReq* dereferences a bogus pointer
+    // and raises c0000005 inside the COMCTL32 dialog callback (c000041d).
+    // Persist the request in DWLP_USER at init and read it back afterwards.
+    MfaReq* req=(MfaReq*)GetWindowLongPtrW(dlg,DWLP_USER);
     const int edits[]={4321,4322,4323,4324};
     const int labels[]={4311,4312,4313,4314};
+    // craftShell-style visuals -------------------------------------------------
+    if(msg==WM_MEASUREITEM){
+        MEASUREITEMSTRUCT* mi=(MEASUREITEMSTRUCT*)lp;
+        if(mi && mi->CtlType==ODT_BUTTON){ mi->itemWidth=87; mi->itemHeight=26; return TRUE; }
+    }
+    if(msg==WM_DRAWITEM){
+        DRAWITEMSTRUCT* ds=(DRAWITEMSTRUCT*)lp;
+        if(ds && ds->CtlType==ODT_BUTTON){
+            drawAuthButton(ds, ds->CtlID==IDOK); return TRUE;
+        }
+    }
+    if(msg==WM_CTLCOLORDLG || msg==WM_CTLCOLORSTATIC || msg==WM_CTLCOLORBTN){
+        HDC dc=(HDC)wp;
+        SetBkMode(dc,TRANSPARENT);
+        if(msg!=WM_CTLCOLORBTN) SetTextColor(dc,kDlgText);
+        static HBRUSH dlgBg=nullptr;
+        if(!dlgBg) dlgBg=CreateSolidBrush(kDlgContentBg);
+        return (LRESULT)dlgBg;
+    }
+    if(msg==WM_CTLCOLOREDIT){
+        HDC dc=(HDC)wp;
+        SetBkColor(dc,RGB(255,255,255));
+        SetTextColor(dc,kDlgText);
+        static HBRUSH editBg=nullptr;
+        if(!editBg) editBg=CreateSolidBrush(RGB(255,255,255));
+        return (LRESULT)editBg;
+    }
+    if(msg==WM_PAINT){
+        PAINTSTRUCT ps; HDC dc=BeginPaint(dlg,&ps);
+        RECT rc; GetClientRect(dlg,&rc);
+        HBRUSH bg=CreateSolidBrush(kDlgContentBg); FillRect(dc,&rc,bg); DeleteObject(bg);
+        // Green auth badge at top-left, same position/role as craftShell.
+        drawAuthBadge(dc,DPI(12),DPI(13),DPI(32));
+        // craftShell wraps the server instruction in a 1px-bordered read-only
+        // box. Outline the info static (4301) to match instead of a naked label.
+        HPEN pen=CreatePen(PS_SOLID,1,kDlgBorder);
+        HPEN op=(HPEN)SelectObject(dc,pen);
+        HBRUSH noBrush=(HBRUSH)SelectObject(dc,GetStockObject(NULL_BRUSH));
+        HWND info=GetDlgItem(dlg,4301);
+        if(info){
+            RECT ir; GetWindowRect(info,&ir);
+            POINT o{ir.left,ir.top}; ScreenToClient(dlg,&o);
+            Rectangle(dc,o.x-DPI(4),o.y-DPI(3),ir.right-ir.left+o.x+DPI(4),ir.bottom-ir.top+o.y+DPI(3));
+        }
+        SelectObject(dc,noBrush); SelectObject(dc,op); DeleteObject(pen);
+        EndPaint(dlg,&ps);
+        return TRUE;
+    }
     if(msg==WM_INITDIALOG){
-        SetWindowTextW(dlg,DW(DK_MFA_TITLE).c_str());
-        SetDlgItemTextW(dlg,4330,DW(DK_MFA_SHOW).c_str());
+        req=(MfaReq*)lp;
+        SetWindowLongPtrW(dlg,DWLP_USER,(LONG_PTR)req);
+        if(!req) return FALSE;
+        // craftShell: MFA title bar shows the server-supplied user name. The
+        // password prompt reuses this dialog and instead supplies an explicit
+        // title ("Password"), so prefer title, then name, then generic.
+        std::wstring caption;
+        if(!req->title.empty())      caption=utf8ToWide(req->title);
+        else if(!req->name.empty())  caption=utf8ToWide(req->name);
+        else                         caption=DW(DK_MFA_TITLE);
+        SetWindowTextW(dlg,caption.c_str());
+        SetDlgItemTextW(dlg,4330,L"Show Contents");   // craftShell hardcodes English
+        // craftShell: a single read-only multiline box holds instruction + every
+        // prompt. Input boxes are full-width with no left-side labels.
         std::wstring info;
-        if(!req->name.empty())     info=utf8ToWide(req->name);
-        if(!req->instruction.empty()){
+        if(!req->instruction.empty()) info=utf8ToWide(req->instruction);
+        for(size_t i=0;i<req->prompts.size() && i<4;++i){
             if(!info.empty()) info+=L"\n";
-            info+=utf8ToWide(req->instruction);
+            std::string p=req->prompts[i].empty()?("Verify "+std::to_string(i+1)):req->prompts[i];
+            info+=utf8ToWide(p);
         }
         SetDlgItemTextW(dlg,4301,info.c_str());
         for(int i=0;i<4;++i){
+            ShowWindow(GetDlgItem(dlg,labels[i]),SW_HIDE);
             if((size_t)i<req->prompts.size()){
-                std::string p=req->prompts[i].empty()?("Verify "+std::to_string(i+1)):req->prompts[i];
-                SetDlgItemTextW(dlg,labels[i],utf8ToWide(p).c_str());
                 SendMessageW(GetDlgItem(dlg,edits[i]),EM_SETPASSWORDCHAR,(WPARAM)'*',0);
             }else{
-                ShowWindow(GetDlgItem(dlg,labels[i]),SW_HIDE);
                 ShowWindow(GetDlgItem(dlg,edits[i]),SW_HIDE);
             }
         }
         SetTimer(dlg,1,120000,nullptr);   // never let the worker wait forever
         return TRUE;
     }
-    if(msg==WM_TIMER){ EndDialog(dlg,IDCANCEL); return TRUE; }
+    if(msg==WM_TIMER){ if(req) req->ok=false; EndDialog(dlg,IDCANCEL); return TRUE; }
     if(msg==WM_COMMAND){
         int id=LOWORD(wp);
         if(id==4330){
-            bool plain=IsDlgButtonChecked(dlg,4230)==BST_CHECKED;
+            bool plain=IsDlgButtonChecked(dlg,4330)==BST_CHECKED;
             for(int i=0;i<4;++i){ HWND e=GetDlgItem(dlg,edits[i]);
                 if(e){ SendMessageW(e,EM_SETPASSWORDCHAR,plain?0:(WPARAM)'*',0);
                        InvalidateRect(e,nullptr,TRUE); } }
             return TRUE;
         }
         if(id==IDOK || id==IDCANCEL){
+            if(!req){ EndDialog(dlg,id); return TRUE; }
             req->ok=(id==IDOK);
             if(req->ok){
                 req->answers.clear();
@@ -2410,7 +2646,156 @@ static INT_PTR CALLBACK mfaDlgProc(HWND dlg,UINT msg,WPARAM wp,LPARAM lp){
             EndDialog(dlg,id); return TRUE;
         }
     }
-    if(msg==WM_CLOSE){ req->ok=false; EndDialog(dlg,IDCANCEL); return TRUE; }
+    if(msg==WM_CLOSE){ if(req) req->ok=false; EndDialog(dlg,IDCANCEL); return TRUE; }
+    return FALSE;
+}
+
+// ---- Full SSH user-authentication dialog (Xshell style, resource 121) ------
+// Lets the user pick password / public-key / keyboard-interactive and supply
+// credentials in one place, replacing the bare password prompt. Uses the same
+// MfaReq queue + DWLP_USER safety as mfaDlgProc.
+static void authEnableSection(HWND dlg,int method){
+    EnableWindow(GetDlgItem(dlg,4511),method==0);
+    EnableWindow(GetDlgItem(dlg,4512),method==0);
+    EnableWindow(GetDlgItem(dlg,4521),method==1);
+    EnableWindow(GetDlgItem(dlg,4522),method==1);
+    EnableWindow(GetDlgItem(dlg,4523),method==1);
+    EnableWindow(GetDlgItem(dlg,4524),method==1);
+    EnableWindow(GetDlgItem(dlg,4525),method==1);
+}
+static void authFillKeys(HWND dlg,const std::wstring& selected){
+    HWND cb=GetDlgItem(dlg,4522);
+    if(!cb) return;
+    SendMessageW(cb,CB_RESETCONTENT,0,0);
+    wchar_t up[MAX_PATH]={0};
+    DWORD n=GetEnvironmentVariableW(L"USERPROFILE",up,MAX_PATH);
+    if(n && n<MAX_PATH){
+        std::wstring dir=std::wstring(up)+L"\\.ssh";
+        WIN32_FIND_DATAW fd; HANDLE h=FindFirstFileW((dir+L"\\id_*").c_str(),&fd);
+        if(h!=INVALID_HANDLE_VALUE){
+            do{
+                if(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+                std::wstring name=fd.cFileName;
+                if(name.size()>4 && name.compare(name.size()-4,4,L".pub")==0) continue;
+                SendMessageW(cb,CB_ADDSTRING,0,(LPARAM)(dir+L"\\"+name).c_str());
+            }while(FindNextFileW(h,&fd));
+            FindClose(h);
+        }
+    }
+    if(!selected.empty()) SendMessageW(cb,CB_ADDSTRING,0,(LPARAM)selected.c_str());
+    if(SendMessageW(cb,CB_GETCOUNT,0,0)>0) SendMessageW(cb,CB_SETCURSEL,0,0);
+}
+static INT_PTR CALLBACK authDlgProc(HWND dlg,UINT msg,WPARAM wp,LPARAM lp){
+    MfaReq* req=(MfaReq*)GetWindowLongPtrW(dlg,DWLP_USER);
+    if(msg==WM_MEASUREITEM){
+        MEASUREITEMSTRUCT* mi=(MEASUREITEMSTRUCT*)lp;
+        if(mi && mi->CtlType==ODT_BUTTON){ mi->itemWidth=87; mi->itemHeight=26; return TRUE; }
+    }
+    if(msg==WM_DRAWITEM){
+        DRAWITEMSTRUCT* ds=(DRAWITEMSTRUCT*)lp;
+        if(ds && ds->CtlType==ODT_BUTTON){ drawAuthButton(ds,ds->CtlID==IDOK); return TRUE; }
+    }
+    if(msg==WM_CTLCOLORDLG || msg==WM_CTLCOLORSTATIC || msg==WM_CTLCOLORBTN){
+        HDC dc=(HDC)wp; SetBkMode(dc,TRANSPARENT);
+        if(msg!=WM_CTLCOLORBTN) SetTextColor(dc,kDlgText);
+        static HBRUSH bg=nullptr; if(!bg) bg=CreateSolidBrush(kDlgContentBg);
+        return (LRESULT)bg;
+    }
+    if(msg==WM_CTLCOLOREDIT){
+        HDC dc=(HDC)wp; SetBkColor(dc,RGB(255,255,255)); SetTextColor(dc,kDlgText);
+        static HBRUSH eb=nullptr; if(!eb) eb=CreateSolidBrush(RGB(255,255,255));
+        return (LRESULT)eb;
+    }
+    if(msg==WM_PAINT){
+        PAINTSTRUCT ps; HDC dc=BeginPaint(dlg,&ps);
+        RECT rc; GetClientRect(dlg,&rc);
+        HBRUSH bg=CreateSolidBrush(kDlgContentBg); FillRect(dc,&rc,bg); DeleteObject(bg);
+        int bsz=DPI(34), bx=rc.right-DPI(20)-bsz, by=DPI(38);
+        drawAuthBadge(dc,bx,by,bsz);
+        EndPaint(dlg,&ps); return TRUE;
+    }
+    if(msg==WM_INITDIALOG){
+        req=(MfaReq*)lp;
+        SetWindowLongPtrW(dlg,DWLP_USER,(LONG_PTR)req);
+        if(!req) return FALSE;
+        // All captions are set here (not in the .rc) so the resource script
+        // stays ASCII-only — rc.exe mis-parses UTF-8 captions without /utf-8.
+        SetWindowTextW(dlg,L"SSH用户身份验证");
+        SetDlgItemTextW(dlg,4500,L"远程主机:");
+        SetDlgItemTextW(dlg,4502,L"登录名:");
+        SetDlgItemTextW(dlg,4504,L"服务器类型:");
+        SetDlgItemTextW(dlg,4506,L"请在下面选择恰当的身份验证方法并提供登录所需的信息。");
+        SetDlgItemTextW(dlg,4510,L"Password(P)");
+        SetDlgItemTextW(dlg,4511,L"密码(W):");
+        SetDlgItemTextW(dlg,4520,L"Public Key(U)");
+        SetDlgItemTextW(dlg,4521,L"用户密钥(K):");
+        SetDlgItemTextW(dlg,4523,L"浏览(B)...");
+        SetDlgItemTextW(dlg,4524,L"密码(P):");
+        SetDlgItemTextW(dlg,4530,L"Keyboard Interactive(I)");
+        SetDlgItemTextW(dlg,4531,L"使用键盘输入用户身份验证。");
+        SetDlgItemTextW(dlg,4540,L"记住密码(R)");
+        SetDlgItemTextW(dlg,IDOK,L"确定");
+        SetDlgItemTextW(dlg,IDCANCEL,L"取消");
+        SetDlgItemTextW(dlg,4501,utf8ToWide(req->host).c_str());
+        SetDlgItemTextW(dlg,4503,utf8ToWide(req->user).c_str());
+        SetDlgItemTextW(dlg,4505,utf8ToWide(req->serverType).c_str());
+        int m=req->authMethod; if(m<0||m>2) m=0;
+        CheckDlgButton(dlg,4510+m,BST_CHECKED);
+        authEnableSection(dlg,m);
+        authFillKeys(dlg,utf8ToWide(req->keyPath));
+        if(!req->keyPath.empty())
+            SetDlgItemTextW(dlg,4512,utf8ToWide(req->keyPath).c_str());
+        CheckDlgButton(dlg,4540,req->remember?BST_CHECKED:BST_UNCHECKED);
+        SetTimer(dlg,1,120000,nullptr);   // never block the worker forever
+        SetFocus(GetDlgItem(dlg,m==0?4512:(m==1?4522:4510)));
+        return FALSE;
+    }
+    if(msg==WM_TIMER){ if(req) req->ok=false; EndDialog(dlg,IDCANCEL); return TRUE; }
+    if(msg==WM_COMMAND){
+        int id=LOWORD(wp);
+        if(id==4510||id==4520||id==4530){
+            int m=(id==4510)?0:((id==4520)?1:2);
+            authEnableSection(dlg,m);
+            SetFocus(GetDlgItem(dlg,m==0?4512:(m==1?4522:4510)));
+            return TRUE;
+        }
+        if(id==4523){  // browse private key
+            wchar_t path[MAX_PATH]={0};
+            OPENFILENAMEW ofn{}; ofn.lStructSize=sizeof(ofn); ofn.hwndOwner=dlg;
+            ofn.lpstrFilter=L"Private key (*.*)\0*.*\0\0";
+            ofn.lpstrFile=path; ofn.nMaxFile=MAX_PATH;
+            ofn.lpstrTitle=L"选择私钥文件";
+            ofn.Flags=OFN_FILEMUSTEXIST|OFN_HIDEREADONLY;
+            if(GetOpenFileNameW(&ofn)){
+                HWND cb=GetDlgItem(dlg,4522);
+                int pos=(int)SendMessageW(cb,CB_ADDSTRING,0,(LPARAM)path);
+                SendMessageW(cb,CB_SETCURSEL,pos,0);
+            }
+            return TRUE;
+        }
+        if(id==IDOK||id==IDCANCEL){
+            if(!req){ EndDialog(dlg,id); return TRUE; }
+            req->ok=(id==IDOK);
+            if(req->ok){
+                req->authMethod=IsDlgButtonChecked(dlg,4510)==BST_CHECKED?0:
+                                (IsDlgButtonChecked(dlg,4520)==BST_CHECKED?1:2);
+                wchar_t b[512]={0};
+                GetDlgItemTextW(dlg,4512,b,512); req->answers.push_back(wideToUtf8(b));
+                req->keyPass.clear();
+                GetDlgItemTextW(dlg,4525,b,512); req->keyPass=wideToUtf8(b);
+                req->keyPath.clear();
+                HWND cb=GetDlgItem(dlg,4522); int sel=(int)SendMessageW(cb,CB_GETCURSEL,0,0);
+                if(sel!=CB_ERR){
+                    int len=(int)SendMessageW(cb,CB_GETLBTEXTLEN,sel,0);
+                    if(len>0 && len<512){ SendMessageW(cb,CB_GETLBTEXT,sel,(LPARAM)b); req->keyPath=wideToUtf8(b); }
+                }
+                req->remember=IsDlgButtonChecked(dlg,4540)==BST_CHECKED;
+            }
+            KillTimer(dlg,1);
+            EndDialog(dlg,id); return TRUE;
+        }
+    }
+    if(msg==WM_CLOSE){ if(req) req->ok=false; EndDialog(dlg,IDCANCEL); return TRUE; }
     return FALSE;
 }
 static void askMfaUI(HWND h){
@@ -2421,7 +2806,10 @@ static void askMfaUI(HWND h){
     if(!req) return;
     // The local shared_ptr keeps the request alive if the worker times out
     // before this dialog is dismissed.
-    DialogBoxParamW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(120),h,mfaDlgProc,(LPARAM)req.get());
+    if(req->kind==1)
+        DialogBoxParamW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(121),h,authDlgProc,(LPARAM)req.get());
+    else
+        DialogBoxParamW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(120),h,mfaDlgProc,(LPARAM)req.get());
     SetEvent(req->ansEvent);
 }
 
@@ -3108,8 +3496,28 @@ static DWORD WINAPI workerThread(LPVOID){
                     { FILE* f=diagOpen("craftFtp_debug.log","a");
                       if(f){ fprintf(f,"[WC_CONNECT] sftpTest ret=%d why=[%s]\n", (int)ok, why.c_str()); fclose(f); } }
                     if(ok){ g_autorunConnectHandled=true; g_useSftp=true; g_sftp.connected=true;
+                        // Full auth dialog "记住密码": persist the password the user
+                        // typed back into the matching saved session (host+user).
+                        if(g_sftp.rememberPass && !g_sftp.pass.empty()){
+                            for(auto& s:g_sessions){
+                                if(s.host==w.a && s.user==w.b){
+                                    s.pass=g_sftp.pass; s.passStored.clear(); saveSessions();
+                                    postLog(h,"SFTP: password remembered for session "+s.name);
+                                    break;
+                                }
+                            }
+                            g_sftp.rememberPass=false;
+                        }
                         xferPoolInit(g_maxConcurrent);
-                        postLog(h,"SFTP logged in as "+w.b); enqueue(WC_LIST_REMOTE);
+                        postLog(h,"SFTP logged in as "+w.b);
+                        // Asset picker: remember which host:user this connection is,
+                        // list the root as before, and enumerate JumpServer assets in
+                        // the background. WM_APP_ASSETS will jump to the last-used
+                        // asset (if any) once enumeration completes on the UI thread.
+                        g_assetOwner=assetKey(w.a,w.b);
+                        g_assetServers.clear();
+                        enqueue(WC_LIST_REMOTE);
+                        enqueue(WC_ENUM_ASSETS);
                         i12MaybeAutoUploadAsync(h,w.port);
                         sftpopRun(h); }
                     else { postLog(h,"SFTP connect failed: "+why,LOG_ERROR); postConnFail(h,w.a+": "+why); g_useSftp=false; if(g_autorunExit && !g_autorunSite.host.empty()) PostMessage(h,WM_APP_AUTOFAIL,0,0); PostMessage(h,WM_APP_DONE,0,0); }
@@ -3160,6 +3568,15 @@ static DWORD WINAPI workerThread(LPVOID){
                 if(g_useSftp){ std::vector<FileInfo> lst; if(sftpList(h,g_remoteDir,lst)) postRemote(lst,"sftp"); else dbgLine("WC_LIST_REMOTE","sftp list FAILED"); }
                 else if(g_useWebdav){ std::vector<FileInfo> lst; if(webdavList(h,g_remoteDir,lst)) postRemote(lst,"webdav"); else dbgLine("WC_LIST_REMOTE","webdav list FAILED"); }
                 else if(g_ftp.connected){ std::vector<FileInfo> lst; if(g_ftp.list(h,g_remoteDir,lst)) postRemote(lst,"ftp"); else dbgLine("WC_LIST_REMOTE","list FAILED"); }
+                break; }
+            case WC_ENUM_ASSETS: {
+                // Background (worker thread): enumerate JumpServer assets. Post the
+                // result to the UI thread; never touch UI globals from here.
+                if(g_useSftp && g_sftp.connected){
+                    auto* vec=new std::vector<AssetEntry>();
+                    sftpEnumAssets(h,*vec);
+                    if(!PostMessage(h,WM_APP_ASSETS,(WPARAM)w.tabId,(LPARAM)vec)) delete vec;
+                }
                 break; }
             case WC_LIST_LOCAL: {
                 // H-08: same UI-thread handoff for the local pane.
@@ -3448,10 +3865,6 @@ static INT_PTR CALLBACK inputProc(HWND dlg,UINT m,WPARAM wp,LPARAM lp){
             SetFocus(GetDlgItem(dlg,100));
             return FALSE; }
         case WM_COMMAND:
-            { int cid=LOWORD(wp); int cnot=HIWORD(wp);
-              if(cid==1003){ HWND h3=GetDlgItem(dlg,1003); int l3=h3?(int)SendMessageW(h3,WM_GETTEXTLENGTH,0,0):-1;
-                wchar_t t3[64]={0}; if(h3) GetWindowTextW(h3,t3,64);
-                dbgLine("CONN-DLG","CMD1003 notify="+std::to_string(cnot)+" len="+std::to_string(l3)+" h3="+std::to_string((long long)(uintptr_t)h3)+" txt=["+wideToUtf8(t3)+"]"); } }
             if(LOWORD(wp)==IDOK){
                 InputCtx* ctx=(InputCtx*)GetWindowLongPtrW(dlg,GWLP_USERDATA);
                 { FILE* f=diagOpen("craftFtp_debug.log","a");
@@ -3523,8 +3936,6 @@ static INT_PTR CALLBACK connDlgProc(HWND dlg,UINT m,WPARAM wp,LPARAM){
             SetDlgItemTextW(dlg,1002,utf8ToWide(g_connTmp.user.empty()?"anonymous":g_connTmp.user).c_str());
             SetDlgItemTextW(dlg,1003,utf8ToWide(g_connTmp.pass).c_str());
             { wchar_t pb[16]; swprintf(pb,16,L"%d",g_connTmp.port?g_connTmp.port:21); SetDlgItemTextW(dlg,1004,pb); }
-            { HWND h1003=GetDlgItem(dlg,1003); int l3=h1003?(int)SendMessageW(h1003,WM_GETTEXTLENGTH,0,0):-1;
-              dbgLine("CONN-DLG","INIT: pass_len="+std::to_string(l3)); }
             // Fill protocol combo (index order must match kProtos below).
             { HWND cb=GetDlgItem(dlg,1005); const char* ps[]={"FTP","SFTP","FTPS","FTPES","WEBDAV","WEBDAVS"};
               for(int i=0;i<6;i++) SendMessageA(cb,CB_ADDSTRING,0,(LPARAM)ps[i]);
@@ -3532,22 +3943,9 @@ static INT_PTR CALLBACK connDlgProc(HWND dlg,UINT m,WPARAM wp,LPARAM){
               SendMessageA(cb,CB_SETCURSEL,sel,0); }
             return TRUE;
         case WM_COMMAND:
-            { int cid=LOWORD(wp); int cnot=HIWORD(wp);
-              if(cid==1003){ HWND h3=GetDlgItem(dlg,1003); int l3=h3?(int)SendMessageW(h3,WM_GETTEXTLENGTH,0,0):-1;
-                wchar_t t3[64]={0}; if(h3) GetWindowTextW(h3,t3,64);
-                dbgLine("CONN-DLG","CMD1003 notify="+std::to_string(cnot)+" len="+std::to_string(l3)+" h3="+std::to_string((long long)(uintptr_t)h3)+" txt=["+wideToUtf8(t3)+"]"); } }
             if(LOWORD(wp)==IDOK){
                 auto get=[&](int id){ wchar_t b[512]; GetDlgItemTextW(dlg,id,b,512); return wideToUtf8(b); };
-                HWND h1003=GetDlgItem(dlg,1003);
-                wchar_t raw[64]={0}; if(h1003) GetWindowTextW(h1003,raw,64);
-                wchar_t raw2[512]={0}; GetDlgItemTextW(dlg,1003,raw2,512);
-                int len3 = h1003 ? GetWindowTextLengthW(h1003) : -1;
-                int len3a = h1003 ? (int)SendMessageW(h1003,WM_GETTEXTLENGTH,0,0) : -1;
-                wchar_t cls[64]={0}; if(h1003) GetClassNameW(h1003,cls,64);
-                BOOL isw = h1003 ? IsWindow(h1003) : FALSE;
-                dbgLine("CONN-DLG","IDOK: dlg="+std::to_string((long long)(uintptr_t)dlg)+" h1003="+std::to_string((long long)(uintptr_t)h1003)+" raw=["+wideToUtf8(raw)+"] raw2=["+wideToUtf8(raw2)+"] len3="+std::to_string(len3)+" len3a="+std::to_string(len3a)+" focus="+std::to_string((long long)(uintptr_t)GetFocus())+" hbtn="+std::to_string((long long)(uintptr_t)GetDlgItem(dlg,1))+" cls=["+wideToUtf8(std::wstring(cls))+"] isw="+std::to_string(isw));
                 g_connTmp.host=get(1001); g_connTmp.user=get(1002); g_connTmp.pass=get(1003); g_connTmp.port=atoi(get(1004).c_str());
-                dbgLine("CONN-DLG","OK: host_len="+std::to_string(g_connTmp.host.size())+" user_len="+std::to_string(g_connTmp.user.size())+" pass_len="+std::to_string(g_connTmp.pass.size())+" port="+std::to_string(g_connTmp.port));
                 { // read selected protocol from combo
                   HWND cb=GetDlgItem(dlg,1005); int sel=(int)SendMessageA(cb,CB_GETCURSEL,0,0);
                   const char* ps[]={"FTP","SFTP","FTPS","FTPES","WEBDAV","WEBDAVS"};
@@ -3645,10 +4043,6 @@ static INT_PTR CALLBACK siteDlgProc(HWND dlg,UINT m,WPARAM wp,LPARAM){
             }
             return TRUE;
         case WM_COMMAND:
-            { int cid=LOWORD(wp); int cnot=HIWORD(wp);
-              if(cid==1003){ HWND h3=GetDlgItem(dlg,1003); int l3=h3?(int)SendMessageW(h3,WM_GETTEXTLENGTH,0,0):-1;
-                wchar_t t3[64]={0}; if(h3) GetWindowTextW(h3,t3,64);
-                dbgLine("CONN-DLG","CMD1003 notify="+std::to_string(cnot)+" len="+std::to_string(l3)+" h3="+std::to_string((long long)(uintptr_t)h3)+" txt=["+wideToUtf8(t3)+"]"); } }
             if(LOWORD(wp)==IDOK){
                 auto get=[&](int id){ wchar_t b[512]; GetDlgItemTextW(dlg,id,b,512); return wideToUtf8(b); };
                 g_sessTmp.name=get(4001); g_sessTmp.host=get(4002);
@@ -3741,10 +4135,6 @@ static INT_PTR CALLBACK folderDlgProc(HWND dlg,UINT m,WPARAM wp,LPARAM){
             CheckDlgButton(dlg,4204,BST_UNCHECKED); // apply to existing: default off
             return TRUE;
         case WM_COMMAND:
-            { int cid=LOWORD(wp); int cnot=HIWORD(wp);
-              if(cid==1003){ HWND h3=GetDlgItem(dlg,1003); int l3=h3?(int)SendMessageW(h3,WM_GETTEXTLENGTH,0,0):-1;
-                wchar_t t3[64]={0}; if(h3) GetWindowTextW(h3,t3,64);
-                dbgLine("CONN-DLG","CMD1003 notify="+std::to_string(cnot)+" len="+std::to_string(l3)+" h3="+std::to_string((long long)(uintptr_t)h3)+" txt=["+wideToUtf8(t3)+"]"); } }
             if(LOWORD(wp)==IDOK){
                 auto get=[&](int id){ wchar_t b[64]; GetDlgItemTextW(dlg,id,b,64); return wideToUtf8(b); };
                 { HWND cb=GetDlgItem(dlg,4201); int sel=(int)SendMessageA(cb,CB_GETCURSEL,0,0);
@@ -3798,10 +4188,6 @@ static INT_PTR CALLBACK authEditProc(HWND dlg,UINT m,WPARAM wp,LPARAM){
             SetDlgItemTextW(dlg,3806,utf8ToWide(g_authTmp.comment).c_str());
             return TRUE;
         case WM_COMMAND:
-            { int cid=LOWORD(wp); int cnot=HIWORD(wp);
-              if(cid==1003){ HWND h3=GetDlgItem(dlg,1003); int l3=h3?(int)SendMessageW(h3,WM_GETTEXTLENGTH,0,0):-1;
-                wchar_t t3[64]={0}; if(h3) GetWindowTextW(h3,t3,64);
-                dbgLine("CONN-DLG","CMD1003 notify="+std::to_string(cnot)+" len="+std::to_string(l3)+" h3="+std::to_string((long long)(uintptr_t)h3)+" txt=["+wideToUtf8(t3)+"]"); } }
             if(LOWORD(wp)==IDOK){
                 auto get=[&](int id){ wchar_t b[512]; GetDlgItemTextW(dlg,id,b,512); return wideToUtf8(b); };
                 g_authTmp.name=get(3801); g_authTmp.user=get(3802); g_authTmp.pass=get(3803);
@@ -3927,10 +4313,15 @@ static void hkListRefresh(HWND lv){
     std::lock_guard<std::mutex> lk(g_knownHostsMu);   // B-03: guard map iteration
     for(auto& kv : g_knownHosts){
         LVITEMW li{}; li.mask=LVIF_TEXT; li.iItem=idx; li.iSubItem=0;
-        std::wstring host=utf8ToWide(kv.first);
-        li.pszText=(LPWSTR)host.c_str();
+        // BUG-34: keys are "host:port|keytype". Show host:port in column 1 and
+        // the algorithm as a prefix of the fingerprint so both stay readable.
+        std::string host=kv.first, alg;
+        size_t bar=host.rfind('|');
+        if(bar!=std::string::npos){ alg=host.substr(bar+1); host.erase(bar); }
+        std::wstring whost=utf8ToWide(host);
+        li.pszText=(LPWSTR)whost.c_str();
         ListView_InsertItem(lv,&li);
-        std::wstring fp=utf8ToWide("SHA256:"+kv.second);
+        std::wstring fp=utf8ToWide(alg.empty()?std::string():("["+alg+"] "))+utf8ToWide("SHA256:"+kv.second);
         ListView_SetItemText(lv,idx,1,(LPWSTR)fp.c_str());
         ++idx;
     }
@@ -4015,31 +4406,70 @@ static void createSiteShortcut(HWND hwnd,int idx){
 // Result of the CHMOD dialog. modeOct is like "644"; recurse asks for -R.
 struct ChmodResult { std::string modeOct; bool recurse=false; };
 static ChmodResult g_chmodTmp;
+// Xftp-style permission editor: 3 triads (owner/group/other) x (read/write/exec).
+// Checkbox IDs in resource 108: owner 3420-3422, group 3423-3425, other 3426-3428.
+static const int kChmodBox[9]={3420,3421,3422, 3423,3424,3425, 3426,3427,3428};
+// octal string -> 9 checkboxes. Uses the LAST 3 octal digits, so 0644 and 644
+// both map to rw-/r--/r--. Missing/fewer digits are treated as 0.
+static void chmodOctalToChecks(HWND dlg,const std::string& oct){
+    int vals[8]; int k=0;
+    for(char c:oct) if(c>='0'&&c<='7' && k<8) vals[k++]=c-'0';
+    int d[3]={0,0,0};
+    if(k>=3){ d[0]=vals[k-3]; d[1]=vals[k-2]; d[2]=vals[k-1]; }
+    else for(int i=0;i<k;++i) d[i]=vals[i];   // <3 digits: left-align, rest 0
+    for(int g=0;g<3;++g) for(int b=0;b<3;++b){
+        int bit=4>>b; // 4,2,1
+        CheckDlgButton(dlg,kChmodBox[g*3+b],(d[g]&bit)?BST_CHECKED:BST_UNCHECKED);
+    }
+}
+// 9 checkboxes -> 3-digit octal string, written back into the edit box.
+static void chmodChecksToOctal(HWND dlg){
+    int d[3]={0,0,0};
+    for(int g=0;g<3;++g){ int v=0;
+        if(IsDlgButtonChecked(dlg,kChmodBox[g*3+0])==BST_CHECKED) v|=4;
+        if(IsDlgButtonChecked(dlg,kChmodBox[g*3+1])==BST_CHECKED) v|=2;
+        if(IsDlgButtonChecked(dlg,kChmodBox[g*3+2])==BST_CHECKED) v|=1;
+        d[g]=v;
+    }
+    wchar_t b[8]; swprintf(b,8,L"%d%d%d",d[0],d[1],d[2]);
+    SetDlgItemTextW(dlg,3401,b);
+}
 static INT_PTR CALLBACK chmodDlgProc(HWND dlg,UINT m,WPARAM wp,LPARAM){
     switch(m){
         case WM_INITDIALOG:
             // V-01: localize CHMOD dialog per language.
             DlgSetCaption(dlg,DK_CHMOD_TITLE);
-            SetDlgItemTextW(dlg,3403,DW(DK_PERM_OCTAL).c_str());
+            SetDlgItemTextW(dlg,3403,DW(DK_PERM_FILE).c_str());
             SetDlgItemTextW(dlg,3404,DW(DK_PERM_HINT).c_str());
+            SetDlgItemTextW(dlg,3432,DW(DK_PERM_NOTE).c_str());
+            SetDlgItemTextW(dlg,3429,DW(DK_PERM_OWNER).c_str());
+            SetDlgItemTextW(dlg,3430,DW(DK_PERM_GROUP).c_str());
+            SetDlgItemTextW(dlg,3431,DW(DK_PERM_OTHER).c_str());
+            for(int i=0;i<9;++i)
+                SetDlgItemTextW(dlg,kChmodBox[i],DW(DK_PERM_READ + (i%3)).c_str());
             SetDlgItemTextW(dlg,3402,DW(DK_RECURSE).c_str());
             SetDlgItemTextW(dlg,IDOK,DW(DK_OK).c_str());
             SetDlgItemTextW(dlg,IDCANCEL,DW(DK_CANCEL).c_str());
             SetDlgItemTextW(dlg,3401,utf8ToWide(g_chmodTmp.modeOct).c_str());
+            chmodOctalToChecks(dlg,g_chmodTmp.modeOct);   // seed checkboxes from octal
             return TRUE;
-        case WM_COMMAND:
-            { int cid=LOWORD(wp); int cnot=HIWORD(wp);
-              if(cid==1003){ HWND h3=GetDlgItem(dlg,1003); int l3=h3?(int)SendMessageW(h3,WM_GETTEXTLENGTH,0,0):-1;
-                wchar_t t3[64]={0}; if(h3) GetWindowTextW(h3,t3,64);
-                dbgLine("CONN-DLG","CMD1003 notify="+std::to_string(cnot)+" len="+std::to_string(l3)+" h3="+std::to_string((long long)(uintptr_t)h3)+" txt=["+wideToUtf8(t3)+"]"); } }
-            if(LOWORD(wp)==IDOK){
+        case WM_COMMAND: {
+            int id=LOWORD(wp), code=HIWORD(wp);
+            // Octal edit changed by user -> update checkboxes (avoid feedback loop:
+            // only on EN_CHANGE with the edit as the control, not programmatic sets).
+            if(id==3401 && code==EN_CHANGE){ wchar_t b[16]; GetDlgItemTextW(dlg,3401,b,16);
+                chmodOctalToChecks(dlg,wideToUtf8(b)); return TRUE; }
+            // Any permission checkbox toggled -> recompute octal.
+            for(int i=0;i<9;++i) if(id==kChmodBox[i]){ chmodChecksToOctal(dlg); return TRUE; }
+            if(id==IDOK){
                 wchar_t b[16]; GetDlgItemTextW(dlg,3401,b,16);
                 g_chmodTmp.modeOct=wideToUtf8(b);
                 g_chmodTmp.recurse=(IsDlgButtonChecked(dlg,3402)==BST_CHECKED);
                 EndDialog(dlg,IDOK); return TRUE;
             }
-                        if(LOWORD(wp)==IDCANCEL){ EndDialog(dlg,IDCANCEL); return TRUE; }
+            if(id==IDCANCEL){ EndDialog(dlg,IDCANCEL); return TRUE; }
             break;
+        }
         case WM_CLOSE: EndDialog(dlg,IDCANCEL); return TRUE;
     }
     return FALSE;
@@ -4367,10 +4797,6 @@ static INT_PTR CALLBACK filterDlgProc(HWND dlg,UINT m,WPARAM wp,LPARAM){
             SetDlgItemTextW(dlg,3701,utf8ToWide(g_fileFilter).c_str());
             return TRUE;
         case WM_COMMAND:
-            { int cid=LOWORD(wp); int cnot=HIWORD(wp);
-              if(cid==1003){ HWND h3=GetDlgItem(dlg,1003); int l3=h3?(int)SendMessageW(h3,WM_GETTEXTLENGTH,0,0):-1;
-                wchar_t t3[64]={0}; if(h3) GetWindowTextW(h3,t3,64);
-                dbgLine("CONN-DLG","CMD1003 notify="+std::to_string(cnot)+" len="+std::to_string(l3)+" h3="+std::to_string((long long)(uintptr_t)h3)+" txt=["+wideToUtf8(t3)+"]"); } }
             if(LOWORD(wp)==IDOK){           // Apply
                 wchar_t b[512]; GetDlgItemTextW(dlg,3701,b,512);
                 g_fileFilter=wideToUtf8(b);
@@ -4449,10 +4875,6 @@ static INT_PTR CALLBACK masterUnlockDlgProc(HWND dlg,UINT m,WPARAM wp,LPARAM){
             SetDlgItemTextW(dlg,IDCANCEL,DW(DK_CANCEL).c_str());
             return TRUE;
         case WM_COMMAND:
-            { int cid=LOWORD(wp); int cnot=HIWORD(wp);
-              if(cid==1003){ HWND h3=GetDlgItem(dlg,1003); int l3=h3?(int)SendMessageW(h3,WM_GETTEXTLENGTH,0,0):-1;
-                wchar_t t3[64]={0}; if(h3) GetWindowTextW(h3,t3,64);
-                dbgLine("CONN-DLG","CMD1003 notify="+std::to_string(cnot)+" len="+std::to_string(l3)+" h3="+std::to_string((long long)(uintptr_t)h3)+" txt=["+wideToUtf8(t3)+"]"); } }
             if(LOWORD(wp)==IDOK){
                 wchar_t b[512]; GetDlgItemTextW(dlg,3411,b,512); g_masterPass=wideToUtf8(b);
                 EndDialog(dlg,IDOK); return TRUE;
@@ -5684,23 +6106,45 @@ static int ThumbPx(){ return g_thumbSize==2?48:(g_thumbSize==1?32:0); }
 // L-10: 返回某文件名在 g_paneImg 中的小图标索引；文件夹走 g_dirIconIdx，
 // 普通文件按扩展名缓存系统小图标（SHGetFileInfo 16x16）。首次调用需 buildLayout
 // 已创建 g_paneImg（WM_CREATE 中 populateListView 之前）。
-static int PaneIconIndex(const std::string& nameUtf8,bool isDir){
+// fullPath 用于 .lnk：shell 需要真实路径才能解析快捷方式目标图标，只给文件名
+// 会拿不到 hIcon 而回退成文件夹图标。
+static int PaneIconIndex(const std::string& nameUtf8,bool isDir,const std::string& fullPath=std::string()){
     if(!g_paneImg) return 0;
     if(isDir) return g_dirIconIdx;
     std::string ext;
     std::string::size_type dot=nameUtf8.find_last_of('.');
     if(dot!=std::string::npos){ ext=nameUtf8.substr(dot); for(auto&c:ext) c=(char)tolower((unsigned char)c); }
+    // .lnk: resolve via full path, cache per shortcut (each points to a different
+    // target); SHGFI_LINKOVERLAY overlays the shortcut arrow on the target icon.
+    if(ext==".lnk"){
+        std::string key=fullPath.empty()?nameUtf8:fullPath;
+        std::map<std::string,int>::iterator it=g_lnkIcon.find(key);
+        if(it!=g_lnkIcon.end()) return it->second;
+        HICON hLnk=nullptr;
+        SHFILEINFOW sfi{};
+        if(SHGetFileInfoW(utf8ToWide(key).c_str(),0,&sfi,sizeof(sfi),
+                          SHGFI_ICON|SHGFI_SMALLICON|SHGFI_LINKOVERLAY) && sfi.hIcon){
+            hLnk=sfi.hIcon;
+        } else {
+            // path missing/unresolvable: fall back to the generic shortcat icon
+            SHSTOCKICONINFO sii{}; sii.cbSize=sizeof(sii);
+            if(SUCCEEDED(SHGetStockIconInfo(SIID_LINK,SHGSI_ICON|SHGSI_SMALLICON,&sii)))
+                hLnk=sii.hIcon;
+        }
+        if(hLnk){
+            int idx=ImageList_AddIcon(g_paneImg,hLnk);
+            DestroyIcon(hLnk);
+            if(idx>=0){ g_lnkIcon[key]=idx; return idx; }
+        }
+        return g_extIcon.count(ext)?g_extIcon[ext]:g_dirIconIdx;
+    }
     std::map<std::string,int>::iterator it=g_extIcon.find(ext);
     if(it!=g_extIcon.end()) return it->second;
-    // 取系统小图标（16x16 真彩色）。.lnk 走文件名解析让 shell 定位目标图标。
+    // 取系统小图标（16x16 真彩色）。
     SHFILEINFOW sfi{};
-    if(ext==".lnk"){
-        SHGetFileInfoW(utf8ToWide(nameUtf8).c_str(),0,&sfi,sizeof(sfi),SHGFI_ICON|SHGFI_SMALLICON);
-    } else {
-        std::wstring probe=ext.empty()?L" ":utf8ToWide(ext);
-        SHGetFileInfoW(probe.c_str(),FILE_ATTRIBUTE_NORMAL,&sfi,sizeof(sfi),
-            SHGFI_ICON|SHGFI_SMALLICON|SHGFI_USEFILEATTRIBUTES);
-    }
+    std::wstring probe=ext.empty()?L" ":utf8ToWide(ext);
+    SHGetFileInfoW(probe.c_str(),FILE_ATTRIBUTE_NORMAL,&sfi,sizeof(sfi),
+        SHGFI_ICON|SHGFI_SMALLICON|SHGFI_USEFILEATTRIBUTES);
     if(!sfi.hIcon) return g_dirIconIdx;
     int idx=ImageList_AddIcon(g_paneImg,sfi.hIcon);
     DestroyIcon(sfi.hIcon);
@@ -5727,6 +6171,19 @@ static int ThumbModeIconIndex(const std::string& nameUtf8,bool isDir,const std::
             if(idx>=0){ g_thumbFileIdx[fullPath]=idx; return idx; }
         }
         // 提取失败：回退该扩展名的类型图标（下方通用路径）。
+    }
+    // .lnk: resolve the actual target via full path so it doesn't fall back to
+    // a folder glyph; cache by path (each shortcut has its own target icon).
+    if(ext==".lnk" && !fullPath.empty()){
+        std::map<std::string,int>::iterator li=g_thumbLnkIcon.find(fullPath);
+        if(li!=g_thumbLnkIcon.end()) return li->second;
+        SHFILEINFOW lsfi{};
+        if(SHGetFileInfoW(utf8ToWide(fullPath).c_str(),0,&lsfi,sizeof(lsfi),
+                          SHGFI_ICON|SHGFI_LARGEICON|SHGFI_LINKOVERLAY) && lsfi.hIcon){
+            int li2=ImageList_AddIcon(g_thumbImg,lsfi.hIcon);
+            DestroyIcon(lsfi.hIcon);
+            if(li2>=0){ g_thumbLnkIcon[fullPath]=li2; return li2; }
+        }
     }
     // 非图片或提取失败：同尺寸类型图标（缓存按扩展名）。
     std::map<std::string,int>::iterator it=g_thumbExtIcon.find(ext);
@@ -5846,7 +6303,7 @@ static void thumbCacheReset(void){
     if(px<=0) return;
     if(g_thumbImg){ ImageList_Destroy(g_thumbImg); g_thumbImg=nullptr; }
     g_thumbImg=ImageList_Create(px,px,ILC_COLOR32|ILC_MASK,4,1);
-    g_thumbExtIcon.clear(); g_thumbFileIdx.clear();
+    g_thumbExtIcon.clear(); g_thumbLnkIcon.clear(); g_thumbFileIdx.clear();
     thumbInvalidate();   // P-02: drop stale in-flight decodes for the old list
     // 预载文件夹图标（索引 0）。
     SHFILEINFOW sfi{};
@@ -5871,7 +6328,7 @@ static void ApplyThumbMode(void){
         ListView_SetImageList(g_remList,g_thumbImg,LVSIL_SMALL);
     } else {
         if(g_thumbImg){ ImageList_Destroy(g_thumbImg); g_thumbImg=nullptr; g_thumbImgSize=0; }
-        g_thumbExtIcon.clear(); g_thumbFileIdx.clear();
+        g_thumbExtIcon.clear(); g_thumbLnkIcon.clear(); g_thumbFileIdx.clear();
         thumbInvalidate();   // P-02: cancel queued decodes when thumbnails are off
         ListView_SetImageList(g_locList,g_paneImg,LVSIL_SMALL);
         ListView_SetImageList(g_remList,g_paneImg,LVSIL_SMALL);
@@ -5914,7 +6371,11 @@ static void populateListView(HWND lv,const std::vector<FileInfo>& items){
                   ico=ThumbModeIconIndex(items[i].name,items[i].isDir,fp);
               }
           } else {
-              ico=PaneIconIndex(items[i].name,items[i].isDir);
+              // .lnk needs a real filesystem path for shell icon resolution.
+              std::string lnkPath;
+              if(lv==g_locList && !items[i].isDir)
+                  lnkPath=items[i].parentPath.empty()?items[i].name:items[i].parentPath+"\\"+items[i].name;
+              ico=PaneIconIndex(items[i].name,items[i].isDir,lnkPath);
           }
           ii.iImage=ico;
           ListView_SetItem(lv,&ii); }
@@ -9286,6 +9747,22 @@ static LRESULT CALLBACK WndProcInner(HWND hwnd,UINT m,WPARAM wp,LPARAM lp){
                   g_remoteListCache[d]=g_remoteList; }
             }
             updateStatus(g_status,"",data);
+            return 0;
+        }
+        case WM_APP_ASSETS: { // worker -> UI: JumpServer asset enumeration done
+            auto* vec=(std::vector<AssetEntry>*)lp;
+            if(vec){ g_assetServers.swap(*vec); delete vec; }
+            dbgLine("SFTP-ASSETS","UI got "+std::to_string(g_assetServers.size())+" assets owner="+g_assetOwner);
+            // Auto-navigate to the last asset the user entered for this host+user.
+            // Only honour paths that look like a bastion asset so we never jump to
+            // a stale arbitrary path from a previous session.
+            if(!g_assetServers.empty() && !g_assetOwner.empty()){
+                std::string last=assetLoadLast(g_assetOwner);
+                if(!last.empty() && (last.rfind("/Favorite/",0)==0 || last.rfind("/Default/",0)==0)){
+                    dbgLine("SFTP-ASSETS","auto-nav to remembered asset "+last);
+                    navRemote(hwnd,last);
+                }
+            }
             return 0;
         }
         case WM_APP_QPROG: { // worker -> progress of the active task

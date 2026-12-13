@@ -199,14 +199,35 @@ static void buildLayout(HWND hwnd) {
     // Xftp 会话树每个节点都有图标；之前没有 ImageList，iImage 全被忽略，
     // 只剩光秃秃的文字和虚线，这是「空/山寨」观感的来源之一。
     if (!g_sessImg) {
-        g_sessImg = ImageList_Create(DPI(16), DPI(16), ILC_COLOR32 | ILC_MASK, 2, 1);
+        g_sessImg = ImageList_Create(DPI(16), DPI(16), ILC_COLOR32 | ILC_MASK, 3, 1);
         SHFILEINFOW sfi{};
         SHGetFileInfoW(L"", FILE_ATTRIBUTE_DIRECTORY, &sfi, sizeof(sfi),
             SHGFI_ICON | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES);
         ImageList_AddIcon(g_sessImg, sfi.hIcon); DestroyIcon(sfi.hIcon);   // 0: folder
-        SHGetFileInfoW(L"x.txt", FILE_ATTRIBUTE_NORMAL, &sfi, sizeof(sfi),
-            SHGFI_ICON | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES);
-        ImageList_AddIcon(g_sessImg, sfi.hIcon); DestroyIcon(sfi.hIcon);   // 1: session
+        // craftShell-style session icon: a hand-drawn monitor (screen + stand),
+        // replacing the old SHGetFileInfo("x.txt") "notepad + pencil" glyph,
+        // which looked nothing like a connection. Drawn with GDI onto a
+        // magenta-backed bitmap; magenta becomes the transparent mask colour.
+        {
+            const int sz = DPI(16);
+            HDC scr = GetDC(nullptr);
+            HBITMAP hb = CreateCompatibleBitmap(scr, sz, sz);
+            HDC mdc = CreateCompatibleDC(scr);
+            HGDIOBJ oldBmp = SelectObject(mdc, hb);
+            HBRUSH mag = CreateSolidBrush(RGB(255, 0, 255));
+            RECT rc{ 0, 0, sz, sz }; FillRect(mdc, &rc, mag);
+            SetBkMode(mdc, TRANSPARENT);
+            HPEN pen = CreatePen(PS_SOLID, DPI(1), RGB(56, 142, 62));   // craftShell green
+            HGDIOBJ oldPen = SelectObject(mdc, pen);
+            Rectangle(mdc, DPI(2), DPI(3), DPI(13), DPI(10));                          // screen
+            MoveToEx(mdc, DPI(7), DPI(10), nullptr); LineTo(mdc, DPI(7), DPI(13));      // stand
+            MoveToEx(mdc, DPI(4), DPI(13), nullptr); LineTo(mdc, DPI(11), DPI(13));     // base
+            SelectObject(mdc, oldPen); DeleteObject(pen);
+            DeleteObject(mag);
+            SelectObject(mdc, oldBmp); DeleteDC(mdc); ReleaseDC(nullptr, scr);
+            ImageList_AddMasked(g_sessImg, hb, RGB(255, 0, 255));       // 1: session monitor
+            DeleteObject(hb);
+        }
     }
     TreeView_SetImageList(g_sess, g_sessImg, TVSIL_NORMAL);
 
@@ -275,12 +296,23 @@ static void buildLayout(HWND hwnd) {
     // 回退 spec §2.7 的 16×DPI(20) 高 image list：高 DPI 下会拉高行高并与列头错位。
     // 恢复 16×DPI(16)，REPORT 视图行高回到改动前的默认值。
     g_paneImg = ImageList_Create(DPI(16), DPI(16), ILC_COLOR32 | ILC_MASK, 4, 1);
-    { SHFILEINFOW sfi{};
-      SHGetFileInfoW(L"", FILE_ATTRIBUTE_DIRECTORY, &sfi, sizeof(sfi),
-          SHGFI_ICON | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES);
-      g_dirIconIdx = ImageList_AddIcon(g_paneImg, sfi.hIcon);   // index 0
+    { HICON hFolder=nullptr;
+      // Use the real Windows folder icon via SHGetStockIconInfo(SIID_FOLDER).
+      // SHGetFileInfo(L"", FILE_ATTRIBUTE_DIRECTORY, ...USEFILEATTRIBUTES) used
+      // here before returned the "network location" glyph (Windows logo + green
+      // LED) on this machine instead of a plain folder — see user screenshot.
+      SHSTOCKICONINFO sii{}; sii.cbSize=sizeof(sii);
+      if(SUCCEEDED(SHGetStockIconInfo(SIID_FOLDER, SHGSI_ICON|SHGSI_SMALLICON, &sii)))
+          hFolder=sii.hIcon;
+      if(!hFolder){
+          SHFILEINFOW sfi{};
+          SHGetFileInfoW(L"", FILE_ATTRIBUTE_DIRECTORY, &sfi, sizeof(sfi),
+              SHGFI_ICON | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES);
+          hFolder=sfi.hIcon;
+      }
+      g_dirIconIdx = hFolder ? ImageList_AddIcon(g_paneImg, hFolder) : -1;
       if(g_dirIconIdx<0) g_dirIconIdx=0;
-      DestroyIcon(sfi.hIcon); }
+      if(hFolder) DestroyIcon(hFolder); }
     // L-10: 文件类型图标由 PaneIconIndex 按扩展名动态加入 g_paneImg，不在此预载。
     // G-08: allow the user to drag column headers to reorder columns and apply the
     // persisted display order. Header is the ListView's child; enable HDS_DRAGDROP

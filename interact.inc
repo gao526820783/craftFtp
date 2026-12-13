@@ -310,6 +310,10 @@ static void navRemoteDirect(HWND hwnd, const std::string& target){
     }
     g_remoteDir = dir;
     SetWindowTextW(g_remPath, utf8ToWide(g_remoteDir).c_str());
+    // Asset picker (方案 B): remember the last JumpServer asset entered for this
+    // host+user so the next connect can jump straight back to it.
+    if(!g_assetOwner.empty() && (dir.rfind("/Favorite/",0)==0 || dir.rfind("/Default/",0)==0))
+        assetSaveLast(g_assetOwner,dir);
     // Keep the last 8 remote directories for the address-bar history menu.
     std::wstring wdir = utf8ToWide(dir);
     if (g_remHistN == 0 || g_remHistArr[0] != wdir) {
@@ -511,6 +515,7 @@ static int selectedQueueTaskId(){
 // 菜单命令基址 9100（避免与远程历史 9000 冲突）。
 static const int kLocDropBase=9100, kLocDropN=8;
 static const int kRemDropBase=9200, kRemDropMax=512;
+static const int kAssetSearchCmd=9750;   // 远程下拉「Search servers...」入口（在 kRemDrop 段之外）
 static std::string g_remDropTargets[kRemDropMax];   // 远程下拉项 -> 绝对路径
 // 已列目录缓存：路径 -> 该目录下的条目。用于远程下拉取「同级」目录（父目录内容），
 // 避免下拉时同步走网络。由 WM_APP_LISTING 在每次列表返回时填充。
@@ -640,17 +645,50 @@ static void localDropDrawItem(HWND hwnd, DRAWITEMSTRUCT* ds){
 
 static void showRemoteDrop(HWND hwnd){
     HMENU m=CreatePopupMenu();
-    int added=0;
     std::string cur=g_remoteDir; if(cur.empty()) cur="/";
+    int n=0;   // number of targets filled in g_remDropTargets[]
+
+    // 0) JumpServer server assets (方案 B). Enumerated on the worker thread after
+    //    connect; ready in g_assetServers via WM_APP_ASSETS. Large sets are the
+    //    normal case, so: a search entry first, then one SUBMENU per group instead
+    //    of a flat list that would overflow the screen. No network I/O here —
+    //    everything below reads the cache filled by WM_APP_ASSETS.
+    if(!g_assetServers.empty()){
+        // Search entry: opens the filterable picker (resource 122).
+        AppendMenuW(m,MF_STRING,kAssetSearchCmd,L"Search servers...");
+        AppendMenuW(m,MF_SEPARATOR,0,nullptr);
+        // Group assets by a.group, preserving first-seen order.
+        std::vector<std::string> groups;
+        std::map<std::string,std::vector<size_t>> byGroup;
+        for(size_t i=0;i<g_assetServers.size();++i){
+            const std::string& g=g_assetServers[i].group;
+            if(byGroup.find(g)==byGroup.end()) groups.push_back(g);
+            byGroup[g].push_back(i);
+        }
+        for(const std::string& gname:groups){
+            HMENU sub=CreatePopupMenu();
+            const std::vector<size_t>& idxs=byGroup[gname];
+            for(size_t j=0;j<idxs.size() && n<kRemDropMax;++j){
+                const AssetEntry& a=g_assetServers[idxs[j]];
+                std::wstring label=utf8ToWide(a.name);
+                if(a.path==cur) label+=L"   [current]";
+                AppendMenuW(sub,MF_STRING,kRemDropBase+1+n,label.c_str());
+                g_remDropTargets[n]=a.path;
+                ++n;
+            }
+            std::wstring glabel=utf8ToWide(gname)+L"  ("+std::to_wstring(idxs.size())+L")";
+            AppendMenuW(m,MF_POPUP,(UINT_PTR)sub,glabel.c_str());
+        }
+        AppendMenuW(m,MF_SEPARATOR,0,nullptr);
+    }
+
     // 1) 上级目录 ".."
     std::string up=remoteParent(cur); if(up.empty()) up="/";
     AppendMenuW(m,MF_STRING,kRemDropBase,(utf8ToWide(up)+L"  (..)").c_str());
-    ++added;
-    AppendMenuW(m,MF_SEPARATOR,0,nullptr);
+
     // 2) 同级目录：从父目录列表缓存取（父目录里的其它子目录）。
     //    缓存由 WM_APP_LISTING 按路径填充；导航经过的目录都在其中，
     //    因此父目录的同级项无需再走网络。取不到时回退为当前目录子目录。
-    int n=0;
     // P0: never do network I/O on the UI thread here. sftpList/ftp.list/webdavList
     // take the same per-tab lock that a concurrent transfer holds for its whole
     // duration, so a synchronous list would freeze the window until the transfer
@@ -674,16 +712,20 @@ static void showRemoteDrop(HWND hwnd){
             std::string full=up=="/" ? "/"+fi.name : up+"/"+fi.name;
             AppendMenuW(m,MF_STRING,kRemDropBase+1+n,utf8ToWide(fi.name).c_str());
             g_remDropTargets[n]=full;
-            ++n; ++added;
+            ++n;
         }
     }
-    if(n==0) AppendMenuA(m,MF_STRING|MF_GRAYED,0,"(no sibling dirs)");
     RECT rc; GetWindowRect(g_remHist,&rc);
     POINT pt{rc.left,rc.bottom};
     int cmd=(int)TrackPopupMenu(m,TPM_RETURNCMD|TPM_RIGHTBUTTON|TPM_NONOTIFY,
         pt.x,pt.y,0,hwnd,nullptr);
     DestroyMenu(m);
     if(cmd==kRemDropBase){ navRemote(hwnd,up); return; }
+    if(cmd==kAssetSearchCmd){
+        std::string picked;
+        if(showAssetSearch(hwnd,picked) && !picked.empty()) navRemote(hwnd,picked);
+        return;
+    }
     if(cmd>=kRemDropBase+1 && cmd<kRemDropBase+1+kRemDropMax){
         int idx=cmd-(kRemDropBase+1);
         if(idx>=0 && idx<n) navRemote(hwnd,g_remDropTargets[idx]);

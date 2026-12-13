@@ -47,6 +47,7 @@ static ssize_t jumpRecvCb(libssh2_socket_t sock, void* buf, size_t len, int flag
 struct Sftp {
     bool connected = false;
     std::string host, user, pass; int port = 22;
+    bool rememberPass=false;   // set when the full auth dialog's "记住密码" is checked
     std::string dest() const { return user + "@" + host; }
     // ---- T-02: in-process libssh2 session handles (reused across calls) ----
     LIBSSH2_SESSION* sess = nullptr;
@@ -113,10 +114,13 @@ static std::string sftpShellQuote(const std::string& in){
 }
 
 // Fetch the last libssh2 error as a human-readable string.
+// libssh2_session_last_error() 的第 3 个参数是错误消息长度，不是错误码；
+// 错误码取函数返回值（等价于 libssh2_session_last_errno）。
 static std::string sftpLastErr(LIBSSH2_SESSION* s){
     char* msg = nullptr;
+    int msgLen = 0;
     int ec = 0;
-    if(s) libssh2_session_last_error(s, &msg, &ec, 0);
+    if(s) ec = libssh2_session_last_error(s, &msg, &msgLen, 0);
     if(msg && msg[0]) return std::string(msg) + " (" + std::to_string(ec) + ")";
     return "error " + std::to_string(ec);
 }
@@ -133,6 +137,13 @@ static std::string hostKeyTypeName(int type){
         case LIBSSH2_HOSTKEY_TYPE_ED25519:    return "ssh-ed25519";
         default:                              return "unknown";
     }
+}
+// BUG-34: a host may expose several key algorithms (rsa + ecdsa + ed25519).
+// libssh2 negotiates one per connection, so keying the trust store by host:port
+// alone produces false "key changed" alarms when the negotiated algorithm
+// differs. Key each entry by host:port|keyType (same fix craftShell applied).
+static std::string hkKey(const std::string& hostPort, const std::string& keyType){
+    return hostPort + "|" + keyType;
 }
 // Verify the SSH host key against the known-hosts store. Runs on the worker
 // thread after a successful handshake. Returns true when the connection may
@@ -156,17 +167,33 @@ static bool sftpCheckHostKey(LIBSSH2_SESSION* sess, const std::string& hostPort,
     // B-03: g_knownHosts is read and (on remember) written here from a worker
     // thread while the UI host-key manager may iterate/erase it. Guard the whole
     // lookup+insert under g_knownHostsMu.
+    const std::string key = hkKey(hostPort, typeStr);
+    bool legacyMigrated = false;
     {
         std::lock_guard<std::mutex> lk(g_knownHostsMu);
-        auto it = g_knownHosts.find(hostPort);
+        auto it = g_knownHosts.find(key);
         if(it != g_knownHosts.end()){
-            if(it->second == fingerprint) return true;       // trusted match
-            why = "HOST KEY MISMATCH for " + hostPort + "\nStored: " + it->second
+            if(it->second == fingerprint) return true;       // trusted match (this algorithm)
+            // Same host AND same algorithm but a different key => real change / MITM.
+            why = "HOST KEY MISMATCH for " + hostPort + " (" + typeStr + ")\nStored: " + it->second
                 + "\nServer: " + fingerprint + "\n\nA changed host key may indicate a "
                   "man-in-the-middle attack. Connection aborted.";
             return false;
         }
+        // Legacy single-key record ("host:port", no "|type"): it was stored
+        // before algorithm-aware keys. If it matches, migrate it to the typed
+        // key and trust; if it does NOT match, do not reject — a server with
+        // several algorithms would otherwise look like a MITM. Treat this
+        // algorithm as unknown and let the normal TOFU prompt decide.
+        auto legacy = g_knownHosts.find(hostPort);
+        if(legacy != g_knownHosts.end() && legacy->second == fingerprint){
+            g_knownHosts[key] = fingerprint;                 // migrate to typed key
+            g_knownHosts.erase(legacy);
+            legacyMigrated = true;
+        }
+        // different key under legacy entry -> carry on to TOFU prompt
     }
+    if(legacyMigrated){ saveSessions(); return true; }        // persist OUTSIDE the lock
     // Unknown host key: ask the UI thread. The UI shows a Yes/No/Cancel prompt
     // (Yes=remember+accept, No=this time, Cancel=reject). Block until answered.
     if(!g_hkReqReady || !g_hkMutex){ why = "host key dialog unavailable"; return false; }
@@ -190,8 +217,8 @@ static bool sftpCheckHostKey(LIBSSH2_SESSION* sess, const std::string& hostPort,
     // to signal the event. Leave the handle for OS cleanup instead of closing
     // it while another thread can still call SetEvent().
     if(!InterlockedCompareExchange(&g_exiting,0,0)) CloseHandle(req->ansEvent);
-    if(act == 1){        // remember + accept
-        { std::lock_guard<std::mutex> lk(g_knownHostsMu); g_knownHosts[hostPort] = fingerprint; }
+    if(act == 1){        // remember + accept (for this algorithm only)
+        { std::lock_guard<std::mutex> lk(g_knownHostsMu); g_knownHosts[key] = fingerprint; }
         saveSessions();
         return true;
     }
@@ -239,7 +266,11 @@ static SOCKET sftpTcpConnect(const std::string& host, int port, std::string& why
 // libssh2 calls the response callback synchronously on the worker thread. The
 // request context is thread_local, NOT libssh2's abstract pointer: the target
 // session tunnelled over a jump channel already uses abstract for SEND/RECV.
-struct SftpAuthUiCtx { HWND hwnd=nullptr; bool cancelled=false; bool challenged=false; };
+// challenged: server really sent a keyboard-interactive challenge (only then
+//             should the MFA dialog pop up).
+// answered:   the user actually typed MFA answers (distinguishes "wrong code"
+//             from "cancelled/empty"), mirroring craftShell's kbdintAnswered_.
+struct SftpAuthUiCtx { HWND hwnd=nullptr; bool cancelled=false; bool challenged=false; bool answered=false; };
 static thread_local SftpAuthUiCtx* g_authUiCtx=nullptr;
 struct SftpAuthUiGuard {
     SftpAuthUiCtx* old=nullptr;
@@ -248,13 +279,9 @@ struct SftpAuthUiGuard {
 };
 // Block the worker until the UI dialog collects answers. 120s hard cap (same as
 // craftShell); the dialog also auto-cancels on its own 120s timer.
-static bool sftpAskMfa(const std::string& name,const std::string& instr,
-                       const std::vector<std::string>& prompts,
-                       std::vector<std::string>& answers){
+static bool sftpAuthPromptUI(const std::shared_ptr<MfaReq>& req){
     SftpAuthUiCtx* ui=g_authUiCtx;
     if(!ui || !ui->hwnd || !g_mfaReqReady || !g_mfaMutex) return false;
-    auto req=std::make_shared<MfaReq>();
-    req->name=name; req->instruction=instr; req->prompts=prompts;
     req->ansEvent=CreateEventW(nullptr,TRUE,FALSE,nullptr);
     if(!req->ansEvent) return false;
     WaitForSingleObject(g_mfaMutex,INFINITE);
@@ -266,16 +293,67 @@ static bool sftpAskMfa(const std::string& name,const std::string& instr,
     for(;;){
         if(WaitForSingleObject(req->ansEvent,200)==WAIT_OBJECT_0){ got=req->ok; break; }
         if(GetTickCount64()>deadline || InterlockedCompareExchange(&g_exiting,0,0)){
-            // Don't close the handle: the UI dialog may still signal it.
+            // Never close the handle here: the UI dialog may still call
+            // SetEvent on it. MfaReq's destructor closes it once both the
+            // worker's and the UI's shared_ptr owners are gone.
             req->ok=false; SetEvent(req->ansEvent); break;
         }
     }
-    // Only the normal answer path can safely close the event. A timeout or
-    // shutdown leaves it to OS cleanup, matching the host-key prompt path.
-    if(got && !InterlockedCompareExchange(&g_exiting,0,0)) CloseHandle(req->ansEvent);
-    if(got) answers=req->answers;
-    else ui->cancelled=true;
+    if(!got) ui->cancelled=true;
     return got;
+}
+static bool sftpAskMfa(const std::string& name,const std::string& instr,
+                       const std::vector<std::string>& prompts,
+                       std::vector<std::string>& answers){
+    auto req=std::make_shared<MfaReq>();
+    req->name=name; req->instruction=instr; req->prompts=prompts;
+    if(!sftpAuthPromptUI(req)) return false;
+    answers=req->answers;
+    return true;
+}
+// Full SSH user-authentication dialog (Xshell style). Shown when the session
+// has no saved credentials. The user picks password / public-key /
+// keyboard-interactive; the choice drives sftpAuthAs below. The bastion's
+// password→keyboard-interactive(OTP) two-step still works: picking password
+// first lets the server issue its OTP challenge, handled by sftpKbdCb.
+struct SftpAuthChoice {
+    int method=0;                 // 0=password, 1=publickey, 2=keyboard-interactive
+    std::string password, keyPath, keyPass;
+    bool remember=false;
+    bool cancelled=true;
+};
+static SftpAuthChoice sftpAskAuth(LIBSSH2_SESSION* sess,const std::string& user,
+                                  const std::string& hostPort,bool useKey,
+                                  const std::string& keyPathIn){
+    SftpAuthChoice out;
+    auto req=std::make_shared<MfaReq>();
+    req->kind=1;                  // full auth dialog (resource 121)
+    req->host=hostPort; req->user=user;
+    // Server type from the SSH banner (e.g. "SSH-2.0-OpenSSH"). For a JumpServer
+    // the vendor often embeds its name; show the raw banner, truncated.
+    if(sess){
+        const char* bn=libssh2_session_banner_get(sess);
+        if(bn){
+            std::string b(bn);
+            size_t cut=b.find(' ');
+            std::string proto=b.substr(0,cut);                 // "SSH-2.0-..."
+            std::string vendor=cut==std::string::npos?"":b.substr(cut+1);
+            if(vendor.size()>60) vendor=vendor.substr(0,60);
+            req->serverType=proto+(vendor.empty()?"":(", "+vendor));
+        }
+    }
+    if(req->serverType.empty()) req->serverType="SSH2";
+    // Preselect: public key if the session is key-based, else password.
+    req->authMethod=(useKey && !keyPathIn.empty())?1:0;
+    req->keyPath=keyPathIn;
+    if(!sftpAuthPromptUI(req)) return out;
+    if(!req->ok) return out;
+    out.method=req->authMethod;
+    out.password=req->answers.empty()?std::string():req->answers[0];
+    out.keyPath=req->keyPath; out.keyPass=req->keyPass;
+    out.remember=req->remember;
+    out.cancelled=false;
+    return out;
 }
 static LIBSSH2_USERAUTH_KBDINT_RESPONSE_FUNC(sftpKbdCb){
     (void)abstract;
@@ -285,9 +363,24 @@ static LIBSSH2_USERAUTH_KBDINT_RESPONSE_FUNC(sftpKbdCb){
         ps.push_back(prompts[i].text
             ? std::string((const char*)prompts[i].text,(size_t)prompts[i].length)
             : std::string());
+    // DIAG: record exactly what the server asked. A bastion's kbint prompt may
+    // request a "Verification code" OR the login "Password" (and sometimes
+    // several prompts at once). Without the prompt text we cannot tell a wrong
+    // OTP from the right code typed into the wrong field. Prompt text only —
+    // never the user's answer.
+    {
+        std::string nm=name?std::string(name,(size_t)name_len):std::string();
+        std::string ins=instruction?std::string(instruction,(size_t)instruction_len):std::string();
+        std::string d="KBDINT name='"+nm+"' prompts="+std::to_string(num_prompts)+" instr='"+ins+"'";
+        for(size_t i=0;i<ps.size();++i) d+=" p"+std::to_string(i)+"='"+ps[i]+"'";
+        dbgLine("SFTP-AUTH",d);
+    }
     std::vector<std::string> ans;
     bool got=sftpAskMfa(name?std::string(name,(size_t)name_len):std::string(),
                         instruction?std::string(instruction,(size_t)instruction_len):std::string(),ps,ans);
+    // Mirrors craftShell kbdintAnswered_: distinguish "code rejected" from
+    // "user cancelled / left it empty" so the error message is accurate.
+    if(g_authUiCtx) g_authUiCtx->answered=got;
     if(!got && g_authUiCtx) g_authUiCtx->cancelled=true;
     // Empty answer on cancel: never forge the login password as an OTP code.
     for(int i=0;i<num_prompts;++i){
@@ -295,6 +388,13 @@ static LIBSSH2_USERAUTH_KBDINT_RESPONSE_FUNC(sftpKbdCb){
         responses[i].text=a.empty()?nullptr:(char*)malloc(a.size()+1);
         if(responses[i].text){ memcpy(responses[i].text,a.data(),a.size()); responses[i].text[a.size()]='\0'; }
         responses[i].length=(unsigned int)a.size();
+    }
+    // Log answer LENGTHS only — never content (OTP/password must not hit disk).
+    {
+        std::string d=std::string("KBDINT answered=")+(got?"1":"0")+" lens=";
+        for(int i=0;i<num_prompts;++i)
+            d+=std::to_string(responses[i].length)+(i+1<num_prompts?",":"");
+        dbgLine("SFTP-AUTH",d);
     }
 }
 
@@ -470,20 +570,15 @@ static bool sftpLoadOpenSshRsaKey(const std::string& keyPath,std::string& pem,st
 // with the TARGET user/password, leaking the target password to the jump host).
 // S-04: PKCS#11 token auth is configured per tab but the in-tree libssh2 build
 // exposes no PKCS#11 API, so we fall back to key/password auth.
-static bool sftpAuthAs(LIBSSH2_SESSION* sess, const std::string& user, const std::string& pass,
+static bool sftpAuthAs(LIBSSH2_SESSION* sess, const std::string& user, std::string& pass,
                        bool useKey, const std::string& keyPath, const std::string& certPath,
-                       std::string& why, HWND hwnd){
+                       const std::string& hostPort, std::string& why, HWND hwnd){
     SftpAuthUiCtx uiCtx; uiCtx.hwnd=hwnd;
     SftpAuthUiGuard uiGuard(&uiCtx);
-    bool usePass = !useKey && !pass.empty();
     dbgLine("SFTP-AUTH","user="+user+" useKey="+std::to_string((int)useKey)+
             " keyPath=["+keyPath+"] cert=["+certPath+"] passlen="+std::to_string(pass.size()));
-    if(usePass){
-        int rc=libssh2_userauth_password(sess, user.c_str(), pass.c_str());
-        dbgLine("SFTP-AUTH","password rc="+std::to_string(rc)+" err="+sftpLastErr(sess));
-        if(rc == 0) return true;
-        // fall through to key auth if password failed
-    }
+    // 1) 公钥：仅当会话选用公钥。craftShell 的教训是不要盲试公钥——堡垒机的
+    //    失败次数上限很低，多余的 publickey 失败会直接触发断连。
     if(useKey && !keyPath.empty()){
         // S-05: OpenSSH CA certificate auth. A configured user certificate
         // (cert-v01, e.g. id_ed25519-cert.pub) is passed as the public-key file
@@ -514,16 +609,78 @@ static bool sftpAuthAs(LIBSSH2_SESSION* sess, const std::string& user, const std
             if(rc == 0) return true;
         }
     }
-    // MFA fallback. Servers with `AuthenticationMethods password,keyboard-interactive`
-    // report the password step as a libssh2 failure, then immediately issue the
-    // OTP prompts. Try keyboard-interactive exactly once, never pre-query
-    // userauth_list (craftShell puzzle 11/18: it desyncs some banners).
-    if(!libssh2_userauth_authenticated(sess))
+    // 2) 密码：没有保存密码时弹窗索取（同 Xshell/Xftp 的连接时密码框）。
+    //    堡垒机是 password → keyboard-interactive(OTP) 两步认证，必须先把
+    //    password 走完，服务器才会发验证码挑战。旧代码在没有密码时直接发
+    //    keyboard-interactive，被服务器以 USERAUTH_FAILURE 拒绝。
+    bool passwordRejected=false;
+    // craftShell parity: the session's configured public key can fail (e.g. the
+    // bastion does not accept ga_rsa). We MUST then ask the user again — otherwise
+    // pass stays empty, the password step below is skipped, and a blind
+    // keyboard-interactive attempt surfaces a raw "-18" with no chance to retype
+    // anything (exactly what a double-click on a key-based, password-less session
+    // used to do). Preselect Password so we never silently retry the same key.
+    bool keyFailed = useKey && !keyPath.empty() && !libssh2_userauth_authenticated(sess);
+    if(keyFailed) dbgLine("SFTP-AUTH","configured key rejected, falling back to auth dialog");
+    if(!libssh2_userauth_authenticated(sess) && pass.empty()){
+        SftpAuthChoice ch=sftpAskAuth(sess,user,hostPort,
+                                       keyFailed?false:useKey, keyFailed?std::string():keyPath);
+        if(ch.cancelled){ uiCtx.cancelled=true; why="authentication cancelled by user"; return false; }
+        if(ch.method==1 && !ch.keyPath.empty()){
+            std::string chosenKey=ch.keyPath;   // keyPath param is const&
+            std::string pem, pubLine;
+            const char* kp=ch.keyPass.empty()?nullptr:ch.keyPass.c_str();
+            if(sftpLoadOpenSshRsaKey(chosenKey,pem,pubLine)){
+                int rc=libssh2_userauth_publickey_frommemory(sess,user.c_str(),user.size(),
+                        pubLine.data(),pubLine.size(),pem.data(),pem.size(),kp);
+                dbgLine("SFTP-AUTH","dialog pubkey rc="+std::to_string(rc)+" err="+sftpLastErr(sess));
+                if(rc==0) return true;
+                passwordRejected=true;
+            } else {
+                std::string pubPath=chosenKey+".pub";
+                std::wstring pubW=utf8ToWide(pubPath);
+                const char* pubUse=(GetFileAttributesW(pubW.c_str())!=INVALID_FILE_ATTRIBUTES)
+                                   ?pubPath.c_str():chosenKey.c_str();
+                int rc=libssh2_userauth_publickey_fromfile(sess,user.c_str(),pubUse,
+                        chosenKey.c_str(),kp);
+                dbgLine("SFTP-AUTH","dialog pubkey file rc="+std::to_string(rc)+" err="+sftpLastErr(sess));
+                if(rc==0) return true;
+                passwordRejected=true;
+            }
+        } else if(ch.method==0){
+            pass=ch.password;                    // written back through ref (see sftpAuth)
+            g_sftp.rememberPass=ch.remember;     // caller persists on success
+        } else {
+            pass.clear();                        // kbint: let sftpKbdCb ask
+        }
+    }
+    if(!libssh2_userauth_authenticated(sess) && !pass.empty()){
+        int rc=libssh2_userauth_password(sess, user.c_str(), pass.c_str());
+        dbgLine("SFTP-AUTH","password rc="+std::to_string(rc)+" err="+sftpLastErr(sess));
+        if(rc == 0) return true;
+        passwordRejected=true;
+    }
+    // 3) keyboard-interactive: the OTP/MFA second stage. Aligned with
+    //    craftShell: even if password was rejected, still attempt kbint — a
+    //    bastion (JumpServer) reports password as failed but immediately sends
+    //    the OTP challenge next. The challenge flag, not passwordRejected,
+    //    decides whether an MFA dialog is shown (sftpKbdCb sets challenged only
+    //    when the server really asked). Never pre-query userauth_list: it
+    //    breaks the read state machine on some servers (craftShell 11/18).
+    if(!libssh2_userauth_authenticated(sess) && !uiCtx.cancelled)
         libssh2_userauth_keyboard_interactive_ex(sess,user.c_str(),
             (unsigned int)user.size(),sftpKbdCb);
     if(libssh2_userauth_authenticated(sess)) return true;
-    if(uiCtx.cancelled) why="MFA input cancelled by user";
-    else if(uiCtx.challenged) why="MFA authentication failed";
+    // Error classification mirrors craftShell: do NOT surface sftpLastErr when
+    // a challenge or a password rejection already explains the failure — the
+    // blind kbint attempt overwrites last_error with a misleading message.
+    if(uiCtx.challenged)
+        why = uiCtx.answered
+            ? "MFA verification code rejected by server (check the code is correct and not expired)"
+            : "MFA verification code not entered or cancelled (server requested keyboard-interactive verification)";
+    else if(passwordRejected)
+        why="password authentication failed: server rejected the password (wrong password, or account locked / too many failed attempts by the bastion host); no further verification challenge was sent";
+    else if(uiCtx.cancelled) why="authentication cancelled by user";
     else why="authentication failed (" + sftpLastErr(sess) + ")";
     return false;
 }
@@ -531,7 +688,8 @@ static bool sftpAuthAs(LIBSSH2_SESSION* sess, const std::string& user, const std
 // Authenticate the target session with the per-tab auth snapshot (B-11).
 static bool sftpAuth(LIBSSH2_SESSION* sess, std::string& why, HWND hwnd){
     const TabCtx& tc=curCtx();
-    return sftpAuthAs(sess, g_sftp.user, g_sftp.pass, tc.useKey, tc.keyPath, tc.certPath, why, hwnd);
+    return sftpAuthAs(sess, g_sftp.user, g_sftp.pass, tc.useKey, tc.keyPath, tc.certPath,
+                      g_sftp.host + ":" + std::to_string(g_sftp.port), why, hwnd);
 }
 
 // Connect (or reconnect) the persistent SFTP session. Returns true if a live
@@ -602,7 +760,8 @@ static bool sftpConnect(HWND hwnd, std::string& why){
             if(!sftpAuthAs(jSess, jUser, jPass,
                            sameAcct && jc.useKey,
                            sameAcct ? jc.keyPath  : std::string(),
-                           sameAcct ? jc.certPath : std::string(), why, hwnd)){
+                           sameAcct ? jc.certPath : std::string(),
+                           jumpHost + ":" + std::to_string(jc.jumpPort), why, hwnd)){
                 libssh2_session_disconnect_ex(jSess, SSH_DISCONNECT_BY_APPLICATION, "jump auth failed", "");
                 libssh2_session_free(jSess); closesocket(s); sftpCsUnlock(); return false;
             }
@@ -757,6 +916,42 @@ static bool sftpTest(HWND hwnd, std::string& why){
     return sftpConnect(hwnd, why);
 }
 
+// ---- JumpServer asset enumeration (方案 B) ---------------------------------
+// Called on the WORKER thread after a successful connect. A bastion's SFTP root
+// has virtual folders "Favorite" (assets one level down) and "Default" (groups
+// one level down, assets two levels down). Enumerate a bounded set so a large
+// asset tree cannot stall the connection. Results go back via WM_APP_ASSETS;
+// never touch UI globals here.
+static bool sftpList(HWND hwnd, const std::string& rdir, std::vector<FileInfo>& out); // fwd
+static void sftpEnumAssets(HWND hwnd, std::vector<AssetEntry>& out){
+    out.clear();
+    if(!g_sftp.connected) return;
+    const int kMaxAssets=200;
+    auto addDirs=[&](const std::string& dir,const std::string& group){
+        std::vector<FileInfo> lst;
+        if(!sftpList(hwnd,dir,lst)) return;
+        for(const FileInfo& fi:lst){
+            if(!fi.isDir || fi.name=="." || fi.name=="..") continue;
+            if((int)out.size()>=kMaxAssets) return;
+            std::string p=(dir=="/"?"/":dir+"/")+fi.name;
+            out.push_back({group,fi.name,p});
+        }
+    };
+    // Favorite: assets directly under /Favorite.
+    addDirs("/Favorite","Favorite");
+    // Default: /Default/<group>/<asset> — enumerate each group (bounded).
+    std::vector<FileInfo> groups;
+    if(sftpList(hwnd,"/Default",groups)){
+        int nGroup=0;
+        for(const FileInfo& g:groups){
+            if(!g.isDir || g.name=="." || g.name=="..") continue;
+            if(nGroup++>=12 || (int)out.size()>=kMaxAssets) break;
+            addDirs("/Default/"+g.name,g.name);
+        }
+    }
+    dbgLine("SFTP-ASSETS","enumerated "+std::to_string(out.size())+" assets");
+}
+
 // Convert a libssh2 LIBSSH2_SFTP_ATTRIBUTES entry into the shared FileInfo.
 static void sftpAttrToFileInfo(const std::string& name, LIBSSH2_SFTP_ATTRIBUTES& a, FileInfo& fi){
     // P0#5: remote names can still carry characters that are illegal on Windows
@@ -812,6 +1007,20 @@ static bool sftpList(HWND hwnd, const std::string& rdir, std::vector<FileInfo>& 
             std::string n(namebuf, rc);
             if(n.empty() || n == "." || n == "..") continue;
             FileInfo fi; sftpAttrToFileInfo(n, a, fi);
+            // readdir_ex reports a symlink's OWN attributes (S_IFLNK), so a
+            // symlink pointing at a directory (e.g. /sbin -> /usr/sbin) shows
+            // isDir=false and gets a blank file glyph. Follow the link with a
+            // stat() here (worker thread, under the same per-tab lock) and mark
+            // it as a directory when the target is one. isLink stays true so the
+            // Type column can still say "shortcut".
+            if(fi.isLink && !fi.isDir){
+                std::string full = rdir=="/" ? "/"+n : rdir+"/"+n;
+                LIBSSH2_SFTP_ATTRIBUTES ta{};
+                if(libssh2_sftp_stat(g_sftp.sftp, full.c_str(), &ta)==0 &&
+                   (ta.permissions & LIBSSH2_SFTP_S_IFMT)==LIBSSH2_SFTP_S_IFDIR){
+                    fi.isDir=true;
+                }
+            }
             out.push_back(fi);
         }
         libssh2_sftp_closedir(dir);

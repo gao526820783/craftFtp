@@ -62,8 +62,8 @@
 /sec.pkl
 /regress_local_up.txt
 
-# Generated installer (built by script/build_installer.bat into dist/)
-/dist/CraftFtp_Setup.bat
+# Generated installer (built by script/CraftFtp.iss into dist/)
+/dist/CraftFtp_Setup.exe
 /dist/*.zip
 
 # App runtime config (auto-created on first run next to the exe)
